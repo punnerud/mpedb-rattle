@@ -1,0 +1,6 @@
+name = "wlock"
+version = "0.1.0"
+defaultTargets = ["WLock"]
+
+[[lean_lib]]
+name = "WLock"

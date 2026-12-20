@@ -1,0 +1,12 @@
+[package]
+name = "wlock1-model"
+version = "0.1.0"
+edition = "2021"
+description = "WLOCK1: explicit-state model checker for mpedb's writer lock (word lock + FLD-2 fallback)"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+
+[profile.release]
+debug = false

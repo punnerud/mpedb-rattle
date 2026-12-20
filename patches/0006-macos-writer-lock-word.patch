@@ -1,0 +1,1638 @@
+From caa0c0d56ab6bb436a0cc78cee96bc7b43cf49f7 Mon Sep 17 00:00:00 2001
+From: Morten Punnerud-Engelstad <morten@punnerud.net>
+Date: Sun, 20 Dec 2026 12:00:00 +0100
+Subject: [PATCH 6/6] macOS: take the writer lock with a word in the mapping,
+ not flock.
+
+FLD-2 takes flock(LOCK_EX) and flock(LOCK_UN) on the sidecar in every
+write transaction. The pair is two system calls; in a sampled profile on
+an M3 Pro it was 16.3 % of a point insert and 16.5 % of a point update.
+
+The lock is now one 64-bit word in the lock area (offset 136). It holds
+nothing, or the process image that owns it: pid, start time (ms, from
+sysctl KERN_PROC_PID) and the low 14 bits of p_idversion, which exec
+renews. Acquire is one CAS from 0, release one CAS back, only by the
+owner. A waiter sets a WAIT bit and sleeps with
+__ulock_wait(UL_COMPARE_AND_WAIT64_SHARED), which keys on the mapped
+object and so is woken across processes; every sleep has a timeout, so
+no wake is load-bearing. After a timed-out sleep with the word unchanged
+it asks the kernel about the owner, and takes the word over, by a CAS
+from exactly the word it judged, only if the owner is definitely gone: no
+such pid, a zombie, another start time, or another idversion. Any error
+or unreadable answer counts as alive. The DIRTY word then decides on
+recovery exactly as after a dead flock holder.
+
+The process-local ERRORCHECK mutex stays. Its registry is keyed by the
+database file's (dev, ino) instead of the sidecar's, because a word that
+names this process while the mutex is free is taken as left by a
+previous image (an exec whose idversion bits collide), and that needs
+one mutex per database per process, also through two paths to one file.
+
+Each process takes flock(LOCK_SH) on the sidecar at its first write and
+keeps it until it detaches, so an older build, which takes LOCK_EX per
+transaction, is excluded instead of racing. It waits until every new
+process has detached.
+
+The protocol is frozen at format in LA_WLOCK_PROTO (offset 128, "WLK1").
+Older files, private mappings and files formatted with MPEDB_WLOCK_FLOCK
+set keep FLD-2; FORMAT_VERSION is unchanged. The boot reinit leaves the
+word alone: a pre-reboot owner is gone by its start time, and a boot id
+that only looks changed must not free a live writer's lock. Linux,
+Windows and wasm are unchanged.
+
+New tests cover the encoding, the liveness answers (zombie, reaped,
+reused pid, exec, another user's pid), takeover and its DIRTY outcomes,
+a live owner never taken over, the FLD-2 fallback and mixed builds, two
+paths to one file, and two multi-process tests: writers SIGKILLed while
+they hold the lock lose and duplicate no commit, and a writer that execs
+holding the lock releases it.
+
+Measured on an M3 Pro (P cores, none class, tmpfs), 15 rounds with
+the arms alternating, the series with and without this patch, paired
+by round, against SQLite 3.45 as the control:
+
+  cell                    mpedb/SQLite before  after   change
+  point-insert            2.39x                2.83x   +19 %
+  point-update            2.26x                2.72x   +20 %
+  contended-writes (4 t)  1.64x                1.94x   +19 %
+  1 writer process        2.20x                2.66x   +21 %
+  4 writer processes      1.43x                1.85x   +30 %
+  16 writer processes     1.41x                1.69x   +19 %
+  64 writer processes     1.69x                1.73x    +2 %
+
+p99 falls in contended-writes (399 -> 14 us) and at 4 processes
+(115 -> 22 us), and rises at 16 processes (1.25 -> 2.77 ms): one
+waiter is woken per release, and a returning releaser can take the
+word first.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/mpedb-core/src/os.rs           | 729 +++++++++++++++++++++++++-
+ crates/mpedb-core/src/shm.rs          |  28 +
+ crates/mpedb-core/src/shm/open.rs     |  31 +-
+ crates/mpedb-core/src/shm/pages.rs    |  56 +-
+ crates/mpedb-core/src/shm/tests.rs    | 220 ++++++++
+ crates/mpedb-core/tests/wlock_kill.rs | 324 ++++++++++++
+ 6 files changed, 1382 insertions(+), 6 deletions(-)
+ create mode 100644 crates/mpedb-core/tests/wlock_kill.rs
+
+diff --git a/crates/mpedb-core/src/os.rs b/crates/mpedb-core/src/os.rs
+index 8f5cad7..c5b26bc 100644
+--- a/crates/mpedb-core/src/os.rs
++++ b/crates/mpedb-core/src/os.rs
+@@ -786,6 +786,605 @@ mod win_lock {
+ #[cfg(windows)]
+ pub use win_lock::WriterLock;
+ 
++// ---- macOS: the writer lock as a word in the mapping (WLOCK1) ---------------
++//
++// FLD-2 takes `flock(LOCK_EX)` and `flock(LOCK_UN)` on the sidecar in every
++// write transaction. That pair is two system calls, about 0.7 µs on an M3 E
++// core, and it was 14-18 % of a point insert or update. The kernel lock is
++// there for one property: the kernel releases it when the holder dies (or
++// execs: the fd is CLOEXEC). This keeps that property without a system call
++// on the uncontended path.
++//
++// The lock is one `AtomicU64` in the lock page, `W`:
++//
++// ```text
++//   W = 0                                              free
++//   W = pid << 47 | WAIT << 46 | idv << 32 | start_ms   held by that process image
++// ```
++//
++// `start_ms` is the process's start time in milliseconds (mod 2^32) and `idv`
++// the low 14 bits of its `p_idversion`, which the kernel renews at every exec.
++// So the word names one process IMAGE, not one pid: a pid reused by a later
++// process has another start time, and an exec'd process another idversion.
++// WAIT says a waiter may be asleep on the word.
++//
++// - Acquire is one CAS `0 → me`. Release is one CAS `me → 0` (or `me|WAIT →
++//   0`, then one wake). Nobody but the owner ever clears an owner's word.
++// - A waiter sets WAIT and sleeps on the word with
++//   `__ulock_wait(UL_COMPARE_AND_WAIT64_SHARED)`, which keys on the mapped
++//   object, so a wake reaches another process. Every sleep has a timeout, so
++//   no wake is load-bearing.
++// - **Owner death.** A waiter whose sleep timed out with the word unchanged
++//   asks the kernel about the owner ([`owner_dead`]). Only a DEFINITE answer
++//   counts: the pid is gone or a zombie, or it is another image (another start
++//   time or idversion). Then one CAS from that exact word to `me` takes the
++//   lock over, and the DIRTY word above this layer says whether recovery must
++//   run, exactly as it does after a dead `flock` holder.
++// - An image that is gone never comes back, so the CAS cannot hand over a lock
++//   its owner still uses.
++//
++// The model of this protocol and its proofs are in mpedb-rattle's `wlock1/`
++// (docs/WLOCK1.md).
++
++/// The word-lock protocol (macOS). Pure functions over the shared word; the
++/// process-local level (re-entrancy, threads of one process) is
++/// [`WriterLock`]'s.
++#[cfg(target_os = "macos")]
++pub mod word_lock {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    use std::sync::LazyLock;
++    use std::time::Duration;
++
++    /// Bits of the pid. macOS pids stay below `PID_MAX` = 99 999 < 2^17.
++    const PID_BITS: u32 = 17;
++    const PID_SHIFT: u32 = 64 - PID_BITS;
++    /// A waiter may be asleep on this word: the releaser must wake one.
++    pub const WAIT: u64 = 1 << (PID_SHIFT - 1);
++    const IDV_BITS: u32 = 14;
++    const IDV_SHIFT: u32 = 32;
++    const IDV_MASK: u64 = (1 << IDV_BITS) - 1;
++    const START_MASK: u64 = (1 << IDV_SHIFT) - 1;
++    const ID_MASK: u64 = !WAIT;
++
++    /// How long a waiter sleeps before it looks at the owner itself, at first
++    /// and at most. The first sleep is also how soon a dead owner is noticed.
++    const FIRST_SLEEP: Duration = Duration::from_millis(1);
++    const MAX_SLEEP: Duration = Duration::from_millis(16);
++    /// Loads of the word before the first sleep. A transaction holds the lock
++    /// for microseconds, so this buys a hand-off between two processes, not
++    /// a wait.
++    const SPINS: u32 = 64;
++
++    /// The identity word of a process image: its pid, its start time in µs
++    /// and its `p_idversion`. `None` for a pid that does not fit (0, or 2^17
++    /// and up).
++    pub fn encode(pid: u32, start_us: u64, idversion: u32) -> Option<u64> {
++        if pid == 0 || pid >= 1 << PID_BITS {
++            return None;
++        }
++        let ms = (start_us / 1000) & START_MASK;
++        let idv = u64::from(idversion) & IDV_MASK;
++        Some((u64::from(pid) << PID_SHIFT) | (idv << IDV_SHIFT) | ms)
++    }
++
++    pub fn pid_of(w: u64) -> u32 {
++        (w >> PID_SHIFT) as u32
++    }
++
++    fn start_ms_of(w: u64) -> u64 {
++        w & START_MASK
++    }
++
++    fn idv_of(w: u64) -> u64 {
++        (w >> IDV_SHIFT) & IDV_MASK
++    }
++
++    /// What the kernel says about a pid now.
++    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
++    pub enum ProcState {
++        /// No process has this pid.
++        Gone,
++        /// It has exited and is not yet reaped: no thread of it runs, and its
++        /// address space is gone.
++        Zombie,
++        /// A live process, started at this instant (µs since the epoch).
++        Live(u64),
++        /// The kernel did not answer. Callers must read this as alive.
++        Unknown,
++    }
++
++    /// `sysctl(KERN_PROC_PID)`. It answers for any user's process (where
++    /// `proc_pidinfo` refuses with EPERM), and it reports zombies, which
++    /// `kill(pid, 0)` counts as alive. libc does not declare `kinfo_proc` for
++    /// Apple, so the four fields are read at their ABI offsets, the same on
++    /// arm64 and x86-64; `own_start_matches_proc_pidinfo` checks them.
++    pub fn proc_state(pid: u32) -> ProcState {
++        const LEN: usize = 648; // sizeof(struct kinfo_proc)
++        const START_SEC: usize = 0; // kp_proc.p_un.p_starttime.tv_sec, i64
++        const START_USEC: usize = 8; // .tv_usec, i32
++        const STAT: usize = 36; // kp_proc.p_stat, char
++        const PID: usize = 40; // kp_proc.p_pid, i32
++        #[repr(C, align(8))]
++        struct Buf([u8; LEN]);
++        let mut buf = Buf([0; LEN]);
++        let mut len = LEN;
++        let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid as libc::c_int];
++        let rc = unsafe {
++            libc::sysctl(
++                mib.as_mut_ptr(),
++                mib.len() as libc::c_uint,
++                buf.0.as_mut_ptr().cast(),
++                &mut len,
++                std::ptr::null_mut(),
++                0,
++            )
++        };
++        if rc != 0 {
++            return ProcState::Unknown;
++        }
++        if len == 0 {
++            return ProcState::Gone;
++        }
++        if len != LEN {
++            return ProcState::Unknown;
++        }
++        let b = &buf.0;
++        let i32_at = |o: usize| i32::from_ne_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
++        let mut sec = [0u8; 8];
++        sec.copy_from_slice(&b[START_SEC..START_SEC + 8]);
++        let sec = i64::from_ne_bytes(sec);
++        let usec = i32_at(START_USEC);
++        if i32_at(PID) != pid as i32 || sec < 0 || !(0..1_000_000).contains(&usec) {
++            return ProcState::Unknown;
++        }
++        if u32::from(b[STAT]) == libc::SZOMB {
++            return ProcState::Zombie;
++        }
++        ProcState::Live(sec as u64 * 1_000_000 + usec as u64)
++    }
++
++    /// The pid's `p_idversion`, which exec renews (pid, start time and
++    /// `p_uniqueid` survive an exec). `proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO)`
++    /// is a private flavor (sys/proc_info_private.h), so the struct is spelled
++    /// here. It answers for another user's process too (measured: pid 1 from
++    /// a user process), where `PROC_PIDTBSDINFO` refuses. `None`: no answer
++    /// (gone: ESRCH; or refused).
++    pub fn proc_idversion(pid: u32) -> Option<u32> {
++        const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
++        #[repr(C)]
++        #[derive(Default)]
++        struct UniqIdentifierInfo {
++            p_uuid: [u8; 16],
++            p_uniqueid: u64,
++            p_puniqueid: u64,
++            p_idversion: i32,
++            p_orig_ppidversion: i32,
++            p_reserve2: u64,
++            p_reserve3: u64,
++        }
++        let mut u = UniqIdentifierInfo::default();
++        let size = std::mem::size_of::<UniqIdentifierInfo>() as libc::c_int;
++        let rc = unsafe {
++            libc::proc_pidinfo(
++                pid as libc::c_int,
++                PROC_PIDUNIQIDENTIFIERINFO,
++                0,
++                (&mut u as *mut UniqIdentifierInfo).cast(),
++                size,
++            )
++        };
++        (rc == size).then_some(u.p_idversion as u32)
++    }
++
++    /// This image's identity word. Cached keyed by pid, because a fork's child
++    /// must not use its parent's (an exec starts with an empty cache).
++    pub fn my_id() -> Option<u64> {
++        use std::sync::atomic::AtomicU32;
++        static PID: AtomicU32 = AtomicU32::new(0);
++        static ID: AtomicU64 = AtomicU64::new(0);
++        let pid = std::process::id();
++        if PID.load(Ordering::Acquire) == pid {
++            return Some(ID.load(Ordering::Acquire));
++        }
++        let ProcState::Live(start_us) = proc_state(pid) else { return None };
++        let id = encode(pid, start_us, proc_idversion(pid)?)?;
++        // The id before the pid, so a thread that matches the pid reads this id.
++        ID.store(id, Ordering::Release);
++        PID.store(pid, Ordering::Release);
++        Some(id)
++    }
++
++    /// Is the process image `w` names DEFINITELY gone, so that it can never
++    /// store into the mapping again? One-sided: `false` means alive or cannot
++    /// tell, and a caller that cannot tell keeps waiting. A wrong `true` would
++    /// hand a live writer's lock to a second writer; a wrong `false` costs a
++    /// wait.
++    ///
++    /// The two kernel calls are not one snapshot, and need not be: a live
++    /// image's pid, start time and idversion never change, so any mismatch,
++    /// whenever it is read, means the image that wrote `w` is gone.
++    pub fn owner_dead(w: u64) -> bool {
++        let pid = pid_of(w);
++        match proc_state(pid) {
++            ProcState::Gone | ProcState::Zombie => true,
++            ProcState::Live(start_us) => {
++                if (start_us / 1000) & START_MASK != start_ms_of(w) {
++                    return true; // the pid now belongs to a later process
++                }
++                // the same process: has it exec'd since?
++                match proc_idversion(pid) {
++                    Some(v) => u64::from(v) & IDV_MASK != idv_of(w),
++                    None => false,
++                }
++            }
++            ProcState::Unknown => false,
++        }
++    }
++
++    // `__ulock_wait` / `__ulock_wake` (libsystem_kernel, macOS 10.12+), looked
++    // up once. `os_sync_wait_on_address` is the public face of the same
++    // call but needs macOS 14.4. The private `UL_COMPARE_AND_WAIT64` keys on
++    // (task, address) and never wakes another process (design/
++    // DESIGN-MACOS-LOCK.md §8 b, measured again for WLOCK1); the `_SHARED`
++    // form keys on the mapped object and does.
++    const UL_COMPARE_AND_WAIT64_SHARED: u32 = 6;
++    const ULF_NO_ERRNO: u32 = 0x0100_0000;
++    type WaitFn = unsafe extern "C" fn(u32, *mut libc::c_void, u64, u32) -> libc::c_int;
++    type WakeFn = unsafe extern "C" fn(u32, *mut libc::c_void, u64) -> libc::c_int;
++
++    fn ulock() -> Option<(WaitFn, WakeFn)> {
++        static FNS: LazyLock<Option<(WaitFn, WakeFn)>> = LazyLock::new(|| unsafe {
++            let w = libc::dlsym(libc::RTLD_DEFAULT, c"__ulock_wait".as_ptr());
++            let k = libc::dlsym(libc::RTLD_DEFAULT, c"__ulock_wake".as_ptr());
++            if w.is_null() || k.is_null() {
++                None
++            } else {
++                Some((
++                    std::mem::transmute::<*mut libc::c_void, WaitFn>(w),
++                    std::mem::transmute::<*mut libc::c_void, WakeFn>(k),
++                ))
++            }
++        });
++        *FNS
++    }
++
++    /// Sleep while `word == expected`, at most `timeout`. True when it timed
++    /// out. Without `__ulock_*` this is a short sleep that always reports a
++    /// timeout, which makes the caller poll (correct, only busier).
++    fn sleep_on(word: &AtomicU64, expected: u64, timeout: Duration) -> bool {
++        let us = timeout.as_micros().clamp(1, u128::from(u32::MAX)) as u32;
++        match ulock() {
++            Some((wait, _)) => {
++                let rc = unsafe {
++                    wait(
++                        UL_COMPARE_AND_WAIT64_SHARED | ULF_NO_ERRNO,
++                        word.as_ptr().cast(),
++                        expected,
++                        us,
++                    )
++                };
++                // ≥ 0: woken or the value differed. -EINTR: look again.
++                if rc >= 0 || rc == -libc::EINTR {
++                    return false;
++                }
++                // Any other error (EFAULT, EINVAL) returned at once: sleep
++                // here, so that the caller does not spin on it.
++                if rc != -libc::ETIMEDOUT {
++                    std::thread::sleep(timeout.min(Duration::from_micros(200)));
++                }
++                true
++            }
++            None => {
++                std::thread::sleep(timeout.min(Duration::from_micros(200)));
++                true
++            }
++        }
++    }
++
++    fn wake_one(word: &AtomicU64) {
++        if let Some((_, wake)) = ulock() {
++            // -ENOENT (nobody asleep) is the common answer and needs nothing.
++            unsafe { wake(UL_COMPARE_AND_WAIT64_SHARED | ULF_NO_ERRNO, word.as_ptr().cast(), 0) };
++        }
++    }
++
++    /// Acquire `word` for `me`, blocking. Returns only holding it. The caller
++    /// holds the process-local level, so one thread per process is here.
++    pub fn acquire(word: &AtomicU64, me: u64) {
++        let mut sleep = FIRST_SLEEP;
++        let mut spins = 0;
++        // Once this caller has slept, others may be asleep too, so it takes
++        // the lock with WAIT set and its release wakes the next one.
++        let mut contended = false;
++        loop {
++            let w = word.load(Ordering::Relaxed);
++            if w == 0 {
++                let want = if contended { me | WAIT } else { me };
++                if word
++                    .compare_exchange(0, want, Ordering::Acquire, Ordering::Relaxed)
++                    .is_ok()
++                {
++                    return;
++                }
++                continue;
++            }
++            if w & ID_MASK == me {
++                // Our own identity, while this process's local level says no
++                // thread of it holds the lock. Only a previous image of this
++                // process can have stored it: one that exec'd with a write
++                // open, and whose idversion matches ours in its low 14 bits
++                // (else `owner_dead` already calls it gone). Take it as it is;
++                // DIRTY decides on recovery. An Acquire fence pairs with that
++                // image's Release stores.
++                std::sync::atomic::fence(Ordering::Acquire);
++                return;
++            }
++            if spins < SPINS {
++                spins += 1;
++                std::hint::spin_loop();
++                continue;
++            }
++            if w & WAIT == 0
++                && word
++                    .compare_exchange(w, w | WAIT, Ordering::Relaxed, Ordering::Relaxed)
++                    .is_err()
++            {
++                continue;
++            }
++            contended = true;
++            let held = w | WAIT;
++            if sleep_on(word, held, sleep) && word.load(Ordering::Relaxed) == held {
++                // A whole sleep with no release. Ask about the owner.
++                if owner_dead(held) {
++                    if word
++                        .compare_exchange(held, me | WAIT, Ordering::Acquire, Ordering::Relaxed)
++                        .is_ok()
++                    {
++                        return;
++                    }
++                    continue;
++                }
++                sleep = (sleep * 2).min(MAX_SLEEP);
++            }
++        }
++    }
++
++    /// One attempt. True when it now holds `word`. `suspect` is this
++    /// process's memory of a word it found held: the owner is asked about
++    /// only once the same word has been seen held for [`FIRST_SLEEP`], so a
++    /// caller polling a busy lock does not pay a sysctl per poll.
++    pub fn try_acquire(word: &AtomicU64, me: u64, suspect: &mut Option<(u64, std::time::Instant)>) -> bool {
++        let w = word.load(Ordering::Relaxed);
++        if w == 0 {
++            return word
++                .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
++                .is_ok();
++        }
++        if w & ID_MASK == me {
++            std::sync::atomic::fence(Ordering::Acquire);
++            return true;
++        }
++        match *suspect {
++            Some((s, since)) if s == w && since.elapsed() >= FIRST_SLEEP => {
++                *suspect = None;
++                owner_dead(w)
++                    && word
++                        .compare_exchange(w, me | (w & WAIT), Ordering::Acquire, Ordering::Relaxed)
++                        .is_ok()
++            }
++            Some((s, _)) if s == w => false,
++            _ => {
++                *suspect = Some((w, std::time::Instant::now()));
++                false
++            }
++        }
++    }
++
++    /// Release `word` if `me` holds it, and wake one sleeper if any may be
++    /// asleep. A word that no longer names `me` is left alone: clearing it
++    /// would release somebody else's lock.
++    pub fn release(word: &AtomicU64, me: u64) {
++        let mut cur = me;
++        loop {
++            match word.compare_exchange(cur, 0, Ordering::Release, Ordering::Relaxed) {
++                Ok(_) => break,
++                Err(now) if now & ID_MASK == me => cur = now,
++                Err(_) => return,
++            }
++        }
++        if cur & WAIT != 0 {
++            wake_one(word);
++        }
++    }
++
++    #[cfg(test)]
++    mod tests {
++        use super::*;
++        use std::process::{Child, Command, Stdio};
++        use std::sync::atomic::AtomicUsize;
++        use std::sync::Arc;
++        use std::time::Instant;
++
++        /// A live process to lend its identity to a test thread.
++        fn sleeper() -> (Child, u64) {
++            let c = Command::new("/bin/sleep").arg("60").stdin(Stdio::null()).spawn().unwrap();
++            let ProcState::Live(start) = proc_state(c.id()) else { panic!("sleeper not live") };
++            let id = encode(c.id(), start, proc_idversion(c.id()).unwrap()).unwrap();
++            (c, id)
++        }
++
++        #[test]
++        fn encode_round_trips_and_refuses_what_does_not_fit() {
++            let id = encode(99_999, 1_797_768_292_107_272, 0x7fff_ffff).unwrap();
++            assert_eq!(pid_of(id), 99_999);
++            assert_eq!(start_ms_of(id), 1_797_768_292_107 & START_MASK);
++            assert_eq!(idv_of(id), 0x3fff);
++            assert_eq!(id & WAIT, 0, "an identity never carries WAIT");
++            assert_eq!(encode(0, 1, 1), None, "pid 0 would encode as the free word");
++            assert_eq!(encode(1 << PID_BITS, 1, 1), None);
++            assert!(encode((1 << PID_BITS) - 1, u64::MAX, u32::MAX).is_some());
++        }
++
++        /// The kinfo_proc offsets are read by hand: this is what checks them.
++        #[test]
++        fn own_start_matches_proc_pidinfo() {
++            let pid = std::process::id();
++            assert_eq!(proc_state(pid), ProcState::Live(crate::os::proc_start_time(pid).unwrap()));
++            let me = my_id().unwrap();
++            assert_eq!(pid_of(me), pid);
++            assert!(!owner_dead(me));
++            // pid 1 belongs to another user (root): both calls answer for it
++            let ProcState::Live(start1) = proc_state(1) else { panic!("launchd") };
++            let idv1 = proc_idversion(1).expect("PROC_PIDUNIQIDENTIFIERINFO for another user's pid");
++            assert!(!owner_dead(encode(1, start1, idv1).unwrap()));
++            assert!(owner_dead(encode(1, start1 + 5_000, idv1).unwrap()), "same pid, other start");
++            assert!(owner_dead(encode(1, start1, idv1 + 1).unwrap()), "same process, another image");
++        }
++
++        /// exec keeps the pid and the start time, and renews p_idversion: the
++        /// image that stored the word is gone, and `owner_dead` must say so.
++        #[test]
++        fn an_exec_d_owner_is_gone() {
++            use std::io::Write;
++            let mut c = Command::new("/bin/sh")
++                .args(["-c", "read x; exec /bin/sleep 60"])
++                .stdin(Stdio::piped())
++                .spawn()
++                .unwrap();
++            let pid = c.id();
++            let ProcState::Live(start) = proc_state(pid) else { panic!() };
++            let before = encode(pid, start, proc_idversion(pid).unwrap()).unwrap();
++            assert!(!owner_dead(before));
++            c.stdin.take().unwrap().write_all(b"go\n").unwrap();
++            assert!(
++                (0..500).any(|_| {
++                    std::thread::sleep(Duration::from_millis(2));
++                    owner_dead(before)
++                }),
++                "the exec'd image still counts as the owner"
++            );
++            assert_eq!(proc_state(pid), ProcState::Live(start), "same pid, same start: only exec");
++            let after = encode(pid, start, proc_idversion(pid).unwrap()).unwrap();
++            assert!(!owner_dead(after), "the new image is alive");
++            c.kill().unwrap();
++            c.wait().unwrap();
++        }
++
++        #[test]
++        fn owner_dead_only_when_definite() {
++            let (mut c, id) = sleeper();
++            assert!(!owner_dead(id));
++            assert!(!owner_dead(id | WAIT), "WAIT is not part of the identity");
++            c.kill().unwrap();
++            // Unreaped: a zombie, which kill(pid, 0) still calls alive.
++            assert!(
++                (0..500).any(|_| {
++                    std::thread::sleep(Duration::from_millis(2));
++                    proc_state(pid_of(id)) == ProcState::Zombie
++                }),
++                "the killed child never showed as a zombie"
++            );
++            assert!(owner_dead(id), "a zombie runs no thread: dead");
++            c.wait().unwrap();
++            assert!(owner_dead(id), "a reaped pid: dead");
++        }
++
++        /// Threads stand in for processes, each with a live sleeper's identity.
++        /// None may be inside together; then one abandons the lock while
++        /// holding it and its sleeper is killed, and the others must take
++        /// over.
++        #[test]
++        fn mutual_exclusion_and_takeover_of_a_dead_owner() {
++            const N: usize = 4;
++            let word = Arc::new(AtomicU64::new(0));
++            let inside = Arc::new(AtomicUsize::new(0));
++            let total = Arc::new(AtomicUsize::new(0));
++            let mut sleepers = Vec::new();
++            let mut threads = Vec::new();
++            for _ in 0..N {
++                let (c, id) = sleeper();
++                sleepers.push(c);
++                let (word, inside, total) = (word.clone(), inside.clone(), total.clone());
++                threads.push(std::thread::spawn(move || {
++                    for _ in 0..2_000 {
++                        acquire(&word, id);
++                        assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0, "two owners");
++                        total.fetch_add(1, Ordering::Relaxed);
++                        std::hint::spin_loop();
++                        inside.fetch_sub(1, Ordering::SeqCst);
++                        release(&word, id);
++                    }
++                }));
++            }
++            for t in threads {
++                t.join().unwrap();
++            }
++            assert_eq!(total.load(Ordering::Relaxed), N * 2_000);
++            assert_eq!(word.load(Ordering::SeqCst), 0);
++
++            // abandon: owner 0 takes it and never releases; its process dies
++            let (mut dead, dead_id) = sleeper();
++            acquire(&word, dead_id);
++            let (live, live_id) = sleeper();
++            let w2 = word.clone();
++            let t0 = Instant::now();
++            let taker = std::thread::spawn(move || acquire(&w2, live_id));
++            std::thread::sleep(Duration::from_millis(30));
++            assert_eq!(word.load(Ordering::SeqCst) & ID_MASK, dead_id, "a live owner keeps it");
++            dead.kill().unwrap();
++            dead.wait().unwrap();
++            taker.join().unwrap();
++            assert_eq!(word.load(Ordering::SeqCst) & ID_MASK, live_id);
++            assert!(t0.elapsed() < Duration::from_secs(5));
++            release(&word, live_id);
++            assert_eq!(word.load(Ordering::SeqCst), 0, "a release clears WAIT too");
++            for mut c in sleepers.into_iter().chain([live]) {
++                let _ = c.kill();
++                let _ = c.wait();
++            }
++        }
++
++        #[test]
++        fn release_leaves_another_owners_word_alone() {
++            let (mut a, a_id) = sleeper();
++            let (mut b, b_id) = sleeper();
++            let word = AtomicU64::new(b_id | WAIT);
++            release(&word, a_id);
++            assert_eq!(word.load(Ordering::SeqCst), b_id | WAIT);
++            release(&word, b_id);
++            assert_eq!(word.load(Ordering::SeqCst), 0);
++            for c in [&mut a, &mut b] {
++                c.kill().unwrap();
++                c.wait().unwrap();
++            }
++        }
++
++        #[test]
++        fn try_acquire_asks_about_the_owner_only_after_a_while() {
++            let (mut c, id) = sleeper();
++            let me = my_id().unwrap();
++            let word = AtomicU64::new(id);
++            let mut suspect = None;
++            assert!(!try_acquire(&word, me, &mut suspect));
++            assert!(suspect.is_some());
++            c.kill().unwrap();
++            c.wait().unwrap();
++            // the owner is dead, but this poll is too soon to ask
++            let quick = Instant::now();
++            if !try_acquire(&word, me, &mut suspect) {
++                assert!(quick.elapsed() < FIRST_SLEEP || word.load(Ordering::SeqCst) == id);
++                std::thread::sleep(FIRST_SLEEP * 2);
++                assert!(try_acquire(&word, me, &mut suspect), "a dead owner is taken over");
++            }
++            assert_eq!(word.load(Ordering::SeqCst), me);
++            release(&word, me);
++            // our own identity in the word, no thread holding: a previous image's
++            let word = AtomicU64::new(me | WAIT);
++            assert!(try_acquire(&word, me, &mut None));
++        }
++    }
++}
++
+ #[cfg(all(unix, not(target_os = "linux")))]
+ mod macos_lock {
+     use mpedb_types::{Error, Result};
+@@ -811,6 +1410,17 @@ mod macos_lock {
+         /// flock auto-release.
+         file: Option<File>,
+         local_mtx: *mut libc::pthread_mutex_t, // process-private ERRORCHECK
++        /// Word lock only (WLOCK1): this process holds `flock(LOCK_SH)` on
++        /// the sidecar. Taken before the first word acquire, held until the
++        /// sidecar closes. It keeps a binary that still takes `LOCK_EX` per
++        /// transaction (FLD-2) out of the section while any process here may
++        /// be in it. Written only under `local_mtx`.
++        #[cfg(target_os = "macos")]
++        shared_held: std::sync::atomic::AtomicBool,
++        /// Word lock only: a held word that `trylock_word` saw, and when it
++        /// first saw it (see `word_lock::try_acquire`). Under `local_mtx`.
++        #[cfg(target_os = "macos")]
++        suspect: Mutex<Option<(u64, std::time::Instant)>>,
+     }
+     // The pthread mutex is thread-safe; the File is Send+Sync. One Inner per
+     // (dev,ino) per process, shared behind Arc.
+@@ -857,7 +1467,15 @@ mod macos_lock {
+         /// Open (creating if absent) the sidecar `<db>.wlock`. Processes that
+         /// open the same inode share one OFD (and one local mutex) via the
+         /// per-(dev,ino) registry, so `flock` exclusion is cross-process.
+-        pub fn open(path: &std::path::Path) -> Result<WriterLock> {
++        ///
++        /// `db` is the database file. On macOS the registry is keyed by ITS
++        /// (dev,ino), not the sidecar's (WLOCK1): the lock word lives in the
++        /// database's mapping, and a word that names this process while the
++        /// local mutex is free is read as left by a previous image of it
++        /// (`word_lock::acquire`). That reading needs one local mutex per
++        /// database per process. Two paths to one database (a symlink) name
++        /// two sidecars, but one database, and now share one mutex.
++        pub fn open(path: &std::path::Path, db: &File) -> Result<WriterLock> {
+             let file = std::fs::OpenOptions::new()
+                 .read(true)
+                 .write(true)
+@@ -868,6 +1486,10 @@ mod macos_lock {
+             let fd = file.as_raw_fd();
+             // belt-and-braces (some fork paths clear O_CLOEXEC creation intent).
+             unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
++            #[cfg(target_os = "macos")]
++            let fd = db.as_raw_fd();
++            #[cfg(not(target_os = "macos"))]
++            let _ = db;
+             let mut st: libc::stat = unsafe { std::mem::zeroed() };
+             if unsafe { libc::fstat(fd, &mut st) } != 0 {
+                 return Err(ioerr("fstat(wlock)"));
+@@ -882,6 +1504,10 @@ mod macos_lock {
+             let inner = Arc::new(Inner {
+                 file: Some(file),
+                 local_mtx: make_errorcheck_mutex(),
++                #[cfg(target_os = "macos")]
++                shared_held: std::sync::atomic::AtomicBool::new(false),
++                #[cfg(target_os = "macos")]
++                suspect: Mutex::new(None),
+             });
+             reg.insert(devino, Arc::downgrade(&inner));
+             Ok(WriterLock { inner })
+@@ -902,6 +1528,10 @@ mod macos_lock {
+                 inner: Arc::new(Inner {
+                     file: None,
+                     local_mtx: make_errorcheck_mutex(),
++                    #[cfg(target_os = "macos")]
++                    shared_held: std::sync::atomic::AtomicBool::new(false),
++                    #[cfg(target_os = "macos")]
++                    suspect: Mutex::new(None),
+                 }),
+             }
+         }
+@@ -969,6 +1599,103 @@ mod macos_lock {
+             }
+             unsafe { libc::pthread_mutex_unlock(self.inner.local_mtx) };
+         }
++
++        /// WLOCK1: `flock(LOCK_SH)` on the sidecar, once per process. Caller
++        /// holds `local_mtx`. `Ok(false)`: `block` was false and a binary that
++        /// takes `LOCK_EX` (FLD-2) holds it now.
++        #[cfg(target_os = "macos")]
++        fn hold_shared(&self, block: bool) -> Result<bool> {
++            use std::sync::atomic::Ordering;
++            if self.inner.shared_held.load(Ordering::Acquire) {
++                return Ok(true);
++            }
++            let Some(f) = self.inner.file.as_ref() else { return Ok(true) };
++            let op = if block { libc::LOCK_SH } else { libc::LOCK_SH | libc::LOCK_NB };
++            loop {
++                if unsafe { libc::flock(f.as_raw_fd(), op) } == 0 {
++                    self.inner.shared_held.store(true, Ordering::Release);
++                    return Ok(true);
++                }
++                match std::io::Error::last_os_error().raw_os_error() {
++                    Some(libc::EINTR) => continue,
++                    Some(libc::EWOULDBLOCK) if !block => return Ok(false),
++                    _ => return Err(ioerr("flock(LOCK_SH)")),
++                }
++            }
++        }
++
++        /// WLOCK1 blocking acquire: the local mutex (re-entrancy → Err), the
++        /// sidecar's shared lock, then the word. On Err nothing is held.
++        #[cfg(target_os = "macos")]
++        pub fn lock_word(&self, word: &std::sync::atomic::AtomicU64) -> Result<()> {
++            let m = self.inner.local_mtx;
++            match unsafe { libc::pthread_mutex_lock(m) } {
++                0 => {}
++                libc::EDEADLK => return Err(reentered()),
++                rc => return Err(Error::Internal(format!("local writer mutex lock: {rc}"))),
++            }
++            let me = match (self.hold_shared(true), super::word_lock::my_id()) {
++                (Ok(_), Some(me)) => me,
++                (Err(e), _) => {
++                    unsafe { libc::pthread_mutex_unlock(m) };
++                    return Err(e);
++                }
++                (Ok(_), None) => {
++                    unsafe { libc::pthread_mutex_unlock(m) };
++                    return Err(Error::Internal(
++                        "writer lock: cannot read this process's identity (pid, start time)".into(),
++                    ));
++                }
++            };
++            super::word_lock::acquire(word, me);
++            Ok(())
++        }
++
++        /// WLOCK1 non-blocking acquire: Ok(Some(())) held, Ok(None) if another
++        /// thread or process holds it.
++        #[cfg(target_os = "macos")]
++        pub fn trylock_word(&self, word: &std::sync::atomic::AtomicU64) -> Result<Option<()>> {
++            let m = self.inner.local_mtx;
++            match unsafe { libc::pthread_mutex_trylock(m) } {
++                0 => {}
++                libc::EDEADLK => return Err(reentered()),
++                libc::EBUSY => return Ok(None),
++                rc => return Err(Error::Internal(format!("local writer mutex trylock: {rc}"))),
++            }
++            let got = match (self.hold_shared(false), super::word_lock::my_id()) {
++                (Ok(true), Some(me)) => {
++                    let mut suspect = self.inner.suspect.lock().unwrap_or_else(|e| e.into_inner());
++                    super::word_lock::try_acquire(word, me, &mut suspect)
++                }
++                (Ok(false), _) => false,
++                (Err(e), _) => {
++                    unsafe { libc::pthread_mutex_unlock(m) };
++                    return Err(e);
++                }
++                (Ok(true), None) => {
++                    unsafe { libc::pthread_mutex_unlock(m) };
++                    return Err(Error::Internal(
++                        "writer lock: cannot read this process's identity (pid, start time)".into(),
++                    ));
++                }
++            };
++            if got {
++                Ok(Some(()))
++            } else {
++                unsafe { libc::pthread_mutex_unlock(m) };
++                Ok(None)
++            }
++        }
++
++        /// WLOCK1 release: the word, then the local mutex. The sidecar's
++        /// shared lock stays.
++        #[cfg(target_os = "macos")]
++        pub fn unlock_word(&self, word: &std::sync::atomic::AtomicU64) {
++            if let Some(me) = super::word_lock::my_id() {
++                super::word_lock::release(word, me);
++            }
++            unsafe { libc::pthread_mutex_unlock(self.inner.local_mtx) };
++        }
+     }
+ }
+ 
+diff --git a/crates/mpedb-core/src/shm.rs b/crates/mpedb-core/src/shm.rs
+index 438525a..5e7b2c1 100644
+--- a/crates/mpedb-core/src/shm.rs
++++ b/crates/mpedb-core/src/shm.rs
+@@ -204,6 +204,17 @@ const LA_MUTEX: usize = 64; // pthread_mutex_t, 128 bytes reserved (Linux)
+ // owner-death recovery failed = ENOTRECOVERABLE, fail-closed).
+ #[cfg(not(target_os = "linux"))]
+ const LA_WRITER_DIRTY: usize = 64; // AtomicU32
++// macOS, WLOCK1: the writer lock as a word in the mapping (`crate::os::
++// word_lock`), in the ex-mutex region's second cache line. `LA_WLOCK_PROTO`
++// is frozen at format: WLOCK_PROTO_WORD for a file this build formatted, 0
++// (FLD-2, the sidecar `flock` per transaction) for every older file.
++#[cfg(target_os = "macos")]
++const LA_WLOCK_PROTO: usize = 128; // u32, init-frozen
++#[cfg(target_os = "macos")]
++const LA_WLOCK_WORD: usize = 136; // AtomicU64: 0 free, else the owner (word_lock)
++/// `LA_WLOCK_PROTO` of a file whose writers use the lock word ("WLK1").
++#[cfg(target_os = "macos")]
++const WLOCK_PROTO_WORD: u32 = u32::from_le_bytes(*b"WLK1");
+ const LA_DURABLE_TXN: usize = 192; // AtomicU64
+ const LA_OLDEST_PINNED: usize = 200; // AtomicU64 (monotone cache)
+ const LA_PID_NS_INO: usize = 208; // u64, frozen per boot epoch
+@@ -1155,6 +1166,23 @@ pub struct Shm {
+     /// mutex). Linux uses the robust pthread mutex in the mapped lock area.
+     #[cfg(not(target_os = "linux"))]
+     wl: crate::os::WriterLock,
++    /// macOS: this file's writers use the lock word (WLOCK1), read from the
++    /// frozen `LA_WLOCK_PROTO` in `post_attach`. False: FLD-2 (`wl` alone).
++    #[cfg(target_os = "macos")]
++    wlock_word: bool,
++}
++
++/// Does a file this process formats get the lock word (WLOCK1)? Yes, unless
++/// `MPEDB_WLOCK_FLOCK` is set, which formats it for FLD-2 instead. That is an
++/// A/B switch, and the way to make a file that a build without WLOCK1 shares
++/// as a writer: such a build takes `LOCK_EX` per transaction, and on a WLOCK1
++/// file it waits until every WLOCK1 process has detached (their `LOCK_SH`).
++/// Read once.
++#[cfg(target_os = "macos")]
++fn wlock_word_for_new_files() -> bool {
++    static FLOCK: std::sync::LazyLock<bool> =
++        std::sync::LazyLock::new(|| std::env::var_os("MPEDB_WLOCK_FLOCK").is_some());
++    !*FLOCK
+ }
+ 
+ // The raw pointer is to a MAP_SHARED region; all concurrent access goes
+diff --git a/crates/mpedb-core/src/shm/open.rs b/crates/mpedb-core/src/shm/open.rs
+index 7d980d8..547df8d 100644
+--- a/crates/mpedb-core/src/shm/open.rs
++++ b/crates/mpedb-core/src/shm/open.rs
+@@ -329,7 +329,11 @@ impl Shm {
+         } else {
+             let mut p = db_path.as_os_str().to_owned();
+             p.push(".wlock");
+-            crate::os::WriterLock::open(Path::new(&p))?
++            #[cfg(unix)]
++            let wl = crate::os::WriterLock::open(Path::new(&p), file)?;
++            #[cfg(not(unix))]
++            let wl = crate::os::WriterLock::open(Path::new(&p))?;
++            wl
+         };
+         Ok(Shm {
+             map: ptr as *mut u8,
+@@ -372,6 +376,8 @@ impl Shm {
+             ],
+             #[cfg(not(target_os = "linux"))]
+             wl,
++            #[cfg(target_os = "macos")]
++            wlock_word: false,
+         })
+     }
+ 
+@@ -426,6 +432,14 @@ impl Shm {
+             }
+         }
+ 
++        // WLOCK1: a shared file this build formats gets the lock word. The
++        // zeroing above left the word free and the protocol at 0 (FLD-2).
++        #[cfg(target_os = "macos")]
++        if !self.is_private && wlock_word_for_new_files() {
++            self.atomic_u32(Self::lock_area_off(LA_WLOCK_PROTO))
++                .store(WLOCK_PROTO_WORD, Ordering::Release);
++        }
++
+         let ns = my_pid_ns_ino()?;
+         let bid = boot_id()?;
+         unsafe {
+@@ -543,6 +557,14 @@ impl Shm {
+ 
+     /// Identity checks + per-boot recovery. Runs on every attach path.
+     pub(super) fn post_attach(&mut self, _schema_hash: &[u8; 32]) -> Result<()> {
++        // Which writer lock this file uses. Frozen at format, which ran before
++        // this on every path that formats.
++        #[cfg(target_os = "macos")]
++        {
++            self.wlock_word = !self.is_private
++                && self.atomic_u32(Self::lock_area_off(LA_WLOCK_PROTO)).load(Ordering::Acquire)
++                    == WLOCK_PROTO_WORD;
++        }
+         let ns_off = Self::lock_area_off(LA_PID_NS_INO);
+         let stored_ns = unsafe { (self.at(ns_off) as *const u64).read() };
+         let my_ns = my_pid_ns_ino()?;
+@@ -603,6 +625,13 @@ impl Shm {
+                     libc::pthread_mutex_init(self.mutex_ptr(), &attr);
+                     libc::pthread_mutexattr_destroy(&mut attr);
+                 }
++                //
++                // The lock word (WLOCK1) is NOT reset here. A pre-reboot owner
++                // is dead by its start time, and the next writer takes the
++                // word over exactly as after any dead owner. Resetting it would
++                // be no safer after a real reboot, and on a boot id that only
++                // LOOKS changed (a clock step moves KERN_BOOTTIME) it would
++                // free a live writer's lock.
+                 #[cfg(not(target_os = "linux"))]
+                 self.writer_dirty().store(0, Ordering::Release);
+                 unsafe {
+diff --git a/crates/mpedb-core/src/shm/pages.rs b/crates/mpedb-core/src/shm/pages.rs
+index 75b6f7d..2bda2d6 100644
+--- a/crates/mpedb-core/src/shm/pages.rs
++++ b/crates/mpedb-core/src/shm/pages.rs
+@@ -563,12 +563,52 @@ impl Shm {
+     /// COST on macOS at 4 and 8. So the residual Windows depth gap is not the
+     /// handoff; that hypothesis is dead, and what #164 step 2 left standing —
+     /// the per-transaction `LockFileEx` syscall pair — is what remains.
++    ///
++    /// WLOCK1 (macOS, a file formatted for it): the lock word in the mapping
++    /// replaces the per-transaction `flock` pair (`crate::os::word_lock`). The
++    /// DIRTY word and everything above it are the same on both paths.
+     #[cfg(not(target_os = "linux"))]
+     pub fn writer_lock(&self) -> Result<bool> {
++        #[cfg(target_os = "macos")]
++        if self.wlock_word {
++            self.wl.lock_word(self.wlock_word_atomic())?; // on Err nothing is held
++            return self.post_acquire();
++        }
+         self.wl.lock()?; // on Err both levels are already released
+         self.post_acquire()
+     }
+ 
++    /// macOS, WLOCK1: the lock word (0 free, else its owner).
++    #[cfg(target_os = "macos")]
++    pub(super) fn wlock_word_atomic(&self) -> &AtomicU64 {
++        self.atomic_u64(Self::lock_area_off(LA_WLOCK_WORD))
++    }
++
++    /// Whether this file's writers use the lock word (WLOCK1) rather than
++    /// the sidecar `flock` per transaction (FLD-2). Always false off macOS.
++    pub fn uses_lock_word(&self) -> bool {
++        #[cfg(target_os = "macos")]
++        {
++            self.wlock_word
++        }
++        #[cfg(not(target_os = "macos"))]
++        {
++            false
++        }
++    }
++
++    /// Release both exclusion levels, whichever lock this file uses. The
++    /// caller has already settled the DIRTY word.
++    #[cfg(not(target_os = "linux"))]
++    fn release_exclusion(&self) {
++        #[cfg(target_os = "macos")]
++        if self.wlock_word {
++            self.wl.unlock_word(self.wlock_word_atomic());
++            return;
++        }
++        self.wl.release_exclusion();
++    }
++
+     /// macOS: the tri-state DIRTY signal (the flock-based analogue of
+     /// EOWNERDEAD). Runs holding both exclusion levels, before any engine write.
+     #[cfg(not(target_os = "linux"))]
+@@ -592,12 +632,12 @@ impl Shm {
+                     // POISON (fail-closed): do NOT clear; release exclusion so a
+                     // later acquirer hard-errors rather than proceed unrecovered.
+                     self.writer_dirty().store(2, Ordering::Release);
+-                    self.wl.release_exclusion();
++                    self.release_exclusion();
+                     Err(e)
+                 }
+             },
+             _ => {
+-                self.wl.release_exclusion();
++                self.release_exclusion();
+                 Err(Error::Internal(
+                     "writer lock unrecoverable (ENOTRECOVERABLE): a prior owner-death \
+                      recovery failed; database wedged pending operator recovery"
+@@ -632,7 +672,15 @@ impl Shm {
+ 
+     #[cfg(not(target_os = "linux"))]
+     pub fn try_writer_lock(&self) -> Result<Option<bool>> {
+-        match self.wl.trylock()? {
++        #[cfg(target_os = "macos")]
++        let got = if self.wlock_word {
++            self.wl.trylock_word(self.wlock_word_atomic())?
++        } else {
++            self.wl.trylock()?
++        };
++        #[cfg(not(target_os = "macos"))]
++        let got = self.wl.trylock()?;
++        match got {
+             None => Ok(None),
+             Some(()) => self.post_acquire().map(Some),
+         }
+@@ -681,7 +729,7 @@ impl Shm {
+         let _ = self
+             .writer_dirty()
+             .compare_exchange(1, 0, Ordering::Release, Ordering::Relaxed);
+-        self.wl.release_exclusion();
++        self.release_exclusion();
+     }
+ 
+     pub(super) fn recover_after_owner_death(&self) -> Result<()> {
+diff --git a/crates/mpedb-core/src/shm/tests.rs b/crates/mpedb-core/src/shm/tests.rs
+index 6bc8a4f..3bf8d11 100644
+--- a/crates/mpedb-core/src/shm/tests.rs
++++ b/crates/mpedb-core/src/shm/tests.rs
+@@ -304,6 +304,226 @@
+         std::fs::remove_file(&p).unwrap();
+     }
+ 
++    // ------------------------------------------ WLOCK1: the lock word (macOS)
++
++    #[cfg(target_os = "macos")]
++    mod wlock1 {
++        use super::*;
++        use crate::os::word_lock::{self, encode, ProcState, WAIT};
++        use std::os::unix::io::AsRawFd;
++        use std::process::{Child, Command, Stdio};
++        use std::time::{Duration, Instant};
++
++        fn sleeper() -> (Child, u64) {
++            let c = Command::new("/bin/sleep").arg("60").stdin(Stdio::null()).spawn().unwrap();
++            let ProcState::Live(start) = word_lock::proc_state(c.id()) else { panic!() };
++            let id = encode(c.id(), start, word_lock::proc_idversion(c.id()).unwrap()).unwrap();
++            (c, id)
++        }
++
++        fn sidecar(p: &std::path::Path) -> std::fs::File {
++            let mut s = p.as_os_str().to_owned();
++            s.push(".wlock");
++            std::fs::OpenOptions::new().read(true).write(true).open(s).unwrap()
++        }
++
++        fn flock_nb(f: &std::fs::File, op: libc::c_int) -> bool {
++            unsafe { libc::flock(f.as_raw_fd(), op | libc::LOCK_NB) == 0 }
++        }
++
++        #[test]
++        fn a_new_file_uses_the_word_and_holds_no_flock_per_transaction() {
++            let (shm, p) = open_test("wl1-word");
++            assert!(shm.uses_lock_word());
++            let me = word_lock::my_id().unwrap();
++            assert!(!shm.writer_lock().unwrap());
++            assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), me);
++            assert_eq!(shm.writer_dirty().load(Ordering::SeqCst), 1);
++            assert!(shm.writer_lock().is_err(), "re-entry is still an error");
++            // Apple's trylock answers the owner EBUSY, not EDEADLK
++            // (rdar://16261552), so trylock reports busy, as on FLD-2.
++            assert!(!matches!(shm.try_writer_lock(), Ok(Some(_))));
++            shm.writer_unlock();
++            assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0);
++            assert_eq!(shm.writer_dirty().load(Ordering::SeqCst), 0);
++            // FLD-2 writers are kept out by the shared flock this process now
++            // holds; other WLOCK1 processes are not.
++            let other = sidecar(&p);
++            assert!(!flock_nb(&other, libc::LOCK_EX), "an FLD-2 writer must not get in");
++            assert!(flock_nb(&other, libc::LOCK_SH));
++            drop(other);
++            assert_eq!(shm.try_writer_lock().unwrap(), Some(false));
++            shm.writer_unlock();
++            drop(shm);
++            let _ = std::fs::remove_file(&p);
++        }
++
++        #[test]
++        fn an_fld2_file_keeps_flock() {
++            let (shm, p) = open_test("wl1-fld2");
++            // what a build without WLOCK1 formats: the protocol field is 0
++            shm.atomic_u32(Shm::lock_area_off(LA_WLOCK_PROTO)).store(0, Ordering::SeqCst);
++            drop(shm);
++            let shm = Shm::open(&p, 4 * 1024 * 1024, 64, Durability::None, &[7u8; 32], &mpedb_types::FilePerms::default()).unwrap();
++            assert!(!shm.uses_lock_word());
++            assert!(!shm.writer_lock().unwrap());
++            assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0, "the word is unused");
++            let other = sidecar(&p);
++            assert!(!flock_nb(&other, libc::LOCK_SH), "FLD-2 holds LOCK_EX in the section");
++            shm.writer_unlock();
++            assert!(flock_nb(&other, libc::LOCK_EX), "and nothing outside it");
++            drop(shm);
++            let _ = std::fs::remove_file(&p);
++        }
++
++        /// An FLD-2 binary in its section keeps a WLOCK1 writer out: the
++        /// shared flock waits for its LOCK_EX.
++        #[test]
++        fn a_word_writer_waits_for_an_fld2_writer() {
++            let (shm, p) = open_test("wl1-mixed");
++            let old = sidecar(&p);
++            assert!(flock_nb(&old, libc::LOCK_EX));
++            assert_eq!(shm.try_writer_lock().unwrap(), None);
++            unsafe { libc::flock(old.as_raw_fd(), libc::LOCK_UN) };
++            assert_eq!(shm.try_writer_lock().unwrap(), Some(false));
++            shm.writer_unlock();
++            drop(shm);
++            let _ = std::fs::remove_file(&p);
++        }
++
++        #[test]
++        fn a_dead_owner_is_taken_over_and_dirty_decides_recovery() {
++            let (shm, p) = open_test("wl1-dead");
++            for (dirty, want) in [(1u32, true), (0, false)] {
++                let (mut c, id) = sleeper();
++                shm.wlock_word_atomic().store(id, Ordering::SeqCst);
++                shm.writer_dirty().store(dirty, Ordering::SeqCst);
++                assert_eq!(shm.try_writer_lock().unwrap(), None, "alive: busy");
++                c.kill().unwrap();
++                c.wait().unwrap();
++                let t = Instant::now();
++                assert_eq!(shm.writer_lock().unwrap(), want, "DIRTY={dirty}");
++                assert!(t.elapsed() < Duration::from_secs(2));
++                assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst) & !WAIT, word_lock::my_id().unwrap());
++                assert_eq!(shm.writer_dirty().load(Ordering::SeqCst), 1);
++                shm.writer_unlock();
++                assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0);
++            }
++            // POISON stays fail-closed on this path too
++            let (mut c, id) = sleeper();
++            c.kill().unwrap();
++            c.wait().unwrap();
++            shm.wlock_word_atomic().store(id, Ordering::SeqCst);
++            shm.writer_dirty().store(2, Ordering::SeqCst);
++            assert!(shm.writer_lock().is_err());
++            assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0, "refused, and released");
++            shm.writer_dirty().store(0, Ordering::SeqCst);
++            drop(shm);
++            let _ = std::fs::remove_file(&p);
++        }
++
++        #[test]
++        fn a_live_owner_is_never_taken_over() {
++            let (shm, p) = open_test("wl1-live");
++            let (mut c, id) = sleeper();
++            shm.wlock_word_atomic().store(id, Ordering::SeqCst);
++            let t = Instant::now();
++            while t.elapsed() < Duration::from_millis(40) {
++                assert_eq!(shm.try_writer_lock().unwrap(), None);
++                std::thread::sleep(Duration::from_millis(2));
++            }
++            assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst) & !WAIT, id);
++            c.kill().unwrap();
++            c.wait().unwrap();
++            assert!(
++                (0..200).any(|_| {
++                    std::thread::sleep(Duration::from_millis(2));
++                    shm.try_writer_lock().unwrap().is_some()
++                }),
++                "the lock must be taken once its owner is gone"
++            );
++            shm.writer_unlock();
++            drop(shm);
++            let _ = std::fs::remove_file(&p);
++        }
++
++        /// The word names this process, but no thread of it holds the lock:
++        /// left by an image of this pid that called exec with a write open.
++        #[test]
++        fn our_own_stale_word_is_taken_with_recovery() {
++            let (shm, p) = open_test("wl1-self");
++            shm.wlock_word_atomic().store(word_lock::my_id().unwrap() | WAIT, Ordering::SeqCst);
++            shm.writer_dirty().store(1, Ordering::SeqCst);
++            assert!(shm.writer_lock().unwrap(), "recovered");
++            shm.writer_unlock();
++            assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0);
++            drop(shm);
++            let _ = std::fs::remove_file(&p);
++        }
++
++        /// Two paths to one database in one process (a symlink: two
++        /// sidecars) share one local level, so a word naming this process is
++        /// never mistaken for a previous image's while a thread here holds it.
++        #[test]
++        fn a_second_path_to_the_same_file_shares_the_local_level() {
++            let (shm, p) = open_test("wl1-link");
++            let link = p.with_extension("link");
++            let _ = std::fs::remove_file(&link);
++            std::os::unix::fs::symlink(&p, &link).unwrap();
++            let shm2 = Shm::open(&link, 4 * 1024 * 1024, 64, Durability::None, &[7u8; 32], &mpedb_types::FilePerms::default()).unwrap();
++            assert!(shm2.uses_lock_word());
++            assert!(!shm.writer_lock().unwrap());
++            std::thread::scope(|s| {
++                s.spawn(|| assert_eq!(shm2.try_writer_lock().unwrap(), None, "the other path must see it held"));
++            });
++            shm.writer_unlock();
++            assert_eq!(shm2.try_writer_lock().unwrap(), Some(false));
++            shm2.writer_unlock();
++            drop((shm, shm2));
++            let mut sc = link.as_os_str().to_owned();
++            sc.push(".wlock");
++            for f in [std::path::PathBuf::from(sc), link] {
++                let _ = std::fs::remove_file(f);
++            }
++            let _ = std::fs::remove_file(&p);
++        }
++
++        /// Threads of one process queue on the local level; the word sees
++        /// one of them at a time.
++        #[test]
++        fn threads_of_one_process_exclude_each_other() {
++            let (shm, p) = open_test("wl1-threads");
++            let shm = std::sync::Arc::new(shm);
++            let inside = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
++            let ts: Vec<_> = (0..4)
++                .map(|_| {
++                    let (shm, inside) = (shm.clone(), inside.clone());
++                    std::thread::spawn(move || {
++                        for i in 0..500 {
++                            let got = if i % 2 == 0 {
++                                shm.writer_lock().unwrap();
++                                true
++                            } else {
++                                shm.try_writer_lock().unwrap().is_some()
++                            };
++                            if got {
++                                assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0);
++                                inside.fetch_sub(1, Ordering::SeqCst);
++                                shm.writer_unlock();
++                            }
++                        }
++                    })
++                })
++                .collect();
++            for t in ts {
++                t.join().unwrap();
++            }
++            assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0);
++            drop(shm);
++            let _ = std::fs::remove_file(&p);
++        }
++    }
++
+     // ------------------------------------------------- write-ahead log tests
+ 
+     /// wal tests run on /dev/shm when available: the torn-tail sweep calls
+diff --git a/crates/mpedb-core/tests/wlock_kill.rs b/crates/mpedb-core/tests/wlock_kill.rs
+new file mode 100644
+index 0000000..bf873e0
+--- /dev/null
++++ b/crates/mpedb-core/tests/wlock_kill.rs
+@@ -0,0 +1,324 @@
++//! WLOCK1: writer processes SIGKILLed while they hold the writer lock.
++//!
++//! Several processes commit one increment at a time into one file. Every
++//! transaction reads the counter `v`, writes `v + 1`, and inserts row `v + 1`
++//! into a log table, all under the writer lock. The parent keeps killing the
++//! process that holds the lock and starting new ones. At the end:
++//!
++//! - the counter equals the number of log rows, and the log holds exactly
++//!   `1..=v`: no commit was lost and none was applied twice (two writers in the
++//!   section at once would both read `v` and collide on row `v + 1`, or one
++//!   increment would vanish);
++//! - page accounting verifies;
++//! - after every kill the counter moved on within the budget: no wedge.
++//!
++//! The holder writes its pid into a side file inside the section, so the
++//! parent can aim. A kill can still land just after the release; most land
++//! inside, which the `recovered` reports count (each one is a takeover whose
++//! DIRTY word said a writer died in its section).
++//!
++//! Portable: the children are this binary re-invoked, and the kill is
++//! `Child::kill`. On macOS this is the lock word (WLOCK1), on Linux the robust
++//! mutex, on Windows `LockFileEx`. `WLOCK_KILL_SECS` (default 4) and
++//! `WLOCK_KILL_WRITERS` (default 4) make it a soak.
++
++use mpedb_core::engine::Engine;
++use mpedb_types::{Config, Value};
++use std::io::{BufRead, BufReader};
++use std::path::{Path, PathBuf};
++use std::process::{Child, Command, Stdio};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++const ROLE: &str = "MPEDB_WK_ROLE";
++const PATH: &str = "MPEDB_WK_PATH";
++
++fn cfg_for(path: &Path) -> Config {
++    let toml = format!(
++        r#"
++[database]
++path = "{}"
++size_mb = 64
++max_readers = 64
++durability = "none"
++
++[[table]]
++name = "ctr"
++primary_key = ["id"]
++
++  [[table.column]]
++  name = "id"
++  type = "int64"
++
++  [[table.column]]
++  name = "v"
++  type = "int64"
++
++[[table]]
++name = "log"
++primary_key = ["id"]
++
++  [[table.column]]
++  name = "id"
++  type = "int64"
++
++  [[table.column]]
++  name = "who"
++  type = "int64"
++"#,
++        mpedb_testkit::toml_path(path)
++    );
++    Config::from_toml_str(&toml).unwrap()
++}
++
++fn open(path: &Path) -> Engine {
++    let cfg = cfg_for(path);
++    Engine::open(&cfg, vec![vec![]; cfg.schema.tables.len()]).unwrap()
++}
++
++fn holder_path(path: &Path) -> PathBuf {
++    path.with_extension("holder")
++}
++
++fn counter(eng: &Engine) -> i64 {
++    let r = eng.begin_read().unwrap();
++    match r.get_by_pk(0, &[Value::Int(0)]).unwrap().expect("counter row")[1] {
++        Value::Int(v) => v,
++        ref other => panic!("counter is {other:?}"),
++    }
++}
++
++fn env_u64(name: &str, default: u64) -> u64 {
++    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
++}
++
++/// A child writer, and a thread that forwards its report lines.
++struct Writer {
++    child: Child,
++    reader: std::thread::JoinHandle<()>,
++}
++
++fn spawn(path: &Path, recovered: &Arc<AtomicU64>, commits: &Arc<AtomicU64>) -> Writer {
++    let mut child = Command::new(std::env::current_exe().unwrap())
++        .args(["--exact", "--ignored", "--nocapture", "wk_child_writer"])
++        .env(ROLE, "writer")
++        .env(PATH, path)
++        .stdout(Stdio::piped())
++        .stderr(Stdio::inherit())
++        .spawn()
++        .unwrap();
++    let out = child.stdout.take().unwrap();
++    let (recovered, commits) = (recovered.clone(), commits.clone());
++    let reader = std::thread::spawn(move || {
++        for line in BufReader::new(out).lines().map_while(Result::ok) {
++            if line == "WK recovered" {
++                recovered.fetch_add(1, Ordering::Relaxed);
++            } else if let Some(n) = line.strip_prefix("WK commits ") {
++                commits.fetch_add(n.parse().unwrap_or(0), Ordering::Relaxed);
++            }
++        }
++    });
++    Writer { child, reader }
++}
++
++#[test]
++fn writers_killed_while_holding_the_lock_lose_and_duplicate_nothing() {
++    let secs = env_u64("WLOCK_KILL_SECS", 4);
++    let writers = env_u64("WLOCK_KILL_WRITERS", 4) as usize;
++    let path = mpedb_testkit::scratch_base().join(format!("mpedb-wk-{}.mpedb", std::process::id()));
++    let _ = std::fs::remove_file(&path);
++    let eng = open(&path);
++    {
++        let mut w = eng.begin_write().unwrap();
++        w.insert_row(0, &[Value::Int(0), Value::Int(0)]).unwrap();
++        w.commit().unwrap();
++    }
++    std::fs::write(holder_path(&path), 0u64.to_le_bytes()).unwrap();
++    let recovered = Arc::new(AtomicU64::new(0));
++    let commits = Arc::new(AtomicU64::new(0));
++    let mut live: Vec<Writer> = (0..writers).map(|_| spawn(&path, &recovered, &commits)).collect();
++    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
++    let mut next = move || {
++        rng ^= rng << 13;
++        rng ^= rng >> 7;
++        rng ^= rng << 17;
++        rng
++    };
++    let (mut kills, mut missed) = (0u64, 0u64);
++    let end = Instant::now() + Duration::from_secs(secs);
++    while Instant::now() < end {
++        std::thread::sleep(Duration::from_millis(5 + next() % 20));
++        let bytes = std::fs::read(holder_path(&path)).unwrap();
++        let pid = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as u32;
++        let Some(i) = live.iter().position(|w| w.child.id() == pid) else {
++            missed += 1;
++            continue;
++        };
++        let mut w = live.swap_remove(i);
++        let before = counter(&eng);
++        w.child.kill().unwrap();
++        let _ = w.child.wait();
++        let _ = w.reader.join();
++        kills += 1;
++        live.push(spawn(&path, &recovered, &commits));
++        // no wedge: some writer commits again after this kill
++        let t = Instant::now();
++        while counter(&eng) <= before {
++            assert!(
++                t.elapsed() < Duration::from_secs(20),
++                "no commit for 20 s after killing pid {pid} (counter stuck at {before})"
++            );
++            std::thread::sleep(Duration::from_millis(1));
++        }
++    }
++    // stop the rest cleanly: the children stop at the stop file
++    std::fs::write(path.with_extension("stop"), b"").unwrap();
++    for w in live {
++        let out = w.child.wait_with_output().unwrap();
++        let _ = w.reader.join();
++        assert!(out.status.success(), "a writer failed: {out:?}");
++    }
++    let v = counter(&eng);
++    let r = eng.begin_read().unwrap();
++    let rows = r.row_count(1).unwrap();
++    assert_eq!(rows, v as u64, "the counter and the log disagree: a commit was lost or doubled");
++    for id in 1..=v {
++        assert!(r.get_by_pk(1, &[Value::Int(id)]).unwrap().is_some(), "log row {id} missing");
++    }
++    drop(r);
++    eng.verify_page_accounting().unwrap();
++    let w = eng.begin_write().unwrap();
++    w.abort();
++    eprintln!(
++        "wlock_kill: writers={writers} secs={secs} commits={v} kills={kills} \
++         (aimed at a pid no longer holding: {missed}) takeovers-with-recovery={}",
++        recovered.load(Ordering::Relaxed)
++    );
++    assert!(kills >= 3, "too few kills to mean anything: {kills}");
++    drop(eng);
++    for ext in ["holder", "stop"] {
++        let _ = std::fs::remove_file(path.with_extension(ext));
++    }
++    let _ = std::fs::remove_file(&path);
++}
++
++/// A writer that execs with its transaction open keeps its pid (and, on
++/// macOS, its start time), but the image that took the lock is gone. Under
++/// FLD-2 the CLOEXEC sidecar fd closes and the kernel drops the `flock`; the
++/// lock word must be taken over just the same (by the exec-renewed
++/// `p_idversion`). The new image is `sleep`, which never touches the file.
++#[cfg(unix)]
++#[test]
++fn a_writer_that_execs_holding_the_lock_releases_it() {
++    let path = mpedb_testkit::scratch_base().join(format!("mpedb-wk-exec-{}.mpedb", std::process::id()));
++    let _ = std::fs::remove_file(&path);
++    let eng = open(&path);
++    {
++        let mut w = eng.begin_write().unwrap();
++        w.insert_row(0, &[Value::Int(0), Value::Int(0)]).unwrap();
++        w.commit().unwrap();
++    }
++    std::fs::write(holder_path(&path), 0u64.to_le_bytes()).unwrap();
++    let mut child = Command::new(std::env::current_exe().unwrap())
++        .args(["--exact", "--ignored", "--nocapture", "wk_child_execs_holding"])
++        .env(ROLE, "exec")
++        .env(PATH, &path)
++        .stdout(Stdio::null())
++        .stderr(Stdio::inherit())
++        .spawn()
++        .unwrap();
++    // the child writes its pid into the holder file inside the section, then execs
++    let t = Instant::now();
++    while std::fs::read(holder_path(&path)).unwrap()[..8] == [0; 8] {
++        assert!(t.elapsed() < Duration::from_secs(20), "the child never took the lock");
++        std::thread::sleep(Duration::from_millis(2));
++    }
++    let t = Instant::now();
++    let recovered = loop {
++        if let Some(w) = eng.try_begin_write().unwrap() {
++            let r = w.recovered;
++            w.abort();
++            break r;
++        }
++        assert!(t.elapsed() < Duration::from_secs(10), "the lock of a writer that exec'd was never released");
++        std::thread::sleep(Duration::from_millis(1));
++    };
++    assert!(child.try_wait().unwrap().is_none(), "the exec'd image is still alive");
++    eprintln!("wlock_kill exec: taken over after {:?}, recovered={recovered}", t.elapsed());
++    assert!(recovered, "the exec'd writer died in its section: the next one recovers");
++    let r = eng.begin_read().unwrap();
++    assert!(r.get_by_pk(1, &[Value::Int(1)]).unwrap().is_none(), "the uncommitted row must not survive");
++    drop(r);
++    child.kill().unwrap();
++    let _ = child.wait();
++    drop(eng);
++    let _ = std::fs::remove_file(holder_path(&path));
++    let _ = std::fs::remove_file(&path);
++}
++
++#[cfg(unix)]
++#[test]
++#[ignore]
++fn wk_child_execs_holding() {
++    use std::os::unix::process::CommandExt;
++    if std::env::var_os(ROLE).is_none_or(|r| r != "exec") {
++        return;
++    }
++    let Some(path) = std::env::var_os(PATH) else { return };
++    let path = PathBuf::from(path);
++    let eng = open(&path);
++    let mut w = eng.begin_write().unwrap();
++    w.insert_row(1, &[Value::Int(1), Value::Int(1)]).unwrap();
++    std::os::unix::fs::FileExt::write_all_at(
++        &std::fs::OpenOptions::new().write(true).open(holder_path(&path)).unwrap(),
++        &u64::from(std::process::id()).to_le_bytes(),
++        0,
++    )
++    .unwrap();
++    let e = Command::new("/bin/sleep").arg("60").exec();
++    panic!("exec failed: {e}");
++}
++
++/// The child half. A no-op unless the parent set `ROLE`.
++#[test]
++#[ignore]
++fn wk_child_writer() {
++    if std::env::var_os(ROLE).is_none_or(|r| r != "writer") {
++        return;
++    }
++    let Some(path) = std::env::var_os(PATH) else { return };
++    let path = PathBuf::from(path);
++    let eng = open(&path);
++    let holder = std::fs::OpenOptions::new().write(true).open(holder_path(&path)).unwrap();
++    let stop = path.with_extension("stop");
++    let me = std::process::id();
++    let mut rng = u64::from(me).wrapping_mul(0x2545_f491_4f6c_dd1d) | 1;
++    let mut n = 0u64;
++    while !stop.exists() {
++        let mut w = eng.begin_write().unwrap();
++        if w.recovered {
++            println!("WK recovered");
++        }
++        let v = match w.get_by_pk(0, &[Value::Int(0)]).unwrap().expect("counter")[1] {
++            Value::Int(v) => v,
++            ref other => panic!("counter is {other:?}"),
++        };
++        #[cfg(unix)]
++        std::os::unix::fs::FileExt::write_all_at(&holder, &u64::from(me).to_le_bytes(), 0).unwrap();
++        #[cfg(windows)]
++        std::os::windows::fs::FileExt::seek_write(&holder, &u64::from(me).to_le_bytes(), 0).unwrap();
++        rng ^= rng << 13;
++        rng ^= rng >> 7;
++        rng ^= rng << 17;
++        if rng % 4 == 0 {
++            std::thread::sleep(Duration::from_micros(rng % 1500));
++        }
++        assert!(w.update_by_pk(0, &[Value::Int(0), Value::Int(v + 1)]).unwrap());
++        w.insert_row(1, &[Value::Int(v + 1), Value::Int(i64::from(me))])
++            .unwrap_or_else(|e| panic!("log row {} taken: two writers read the same counter ({e})", v + 1));
++        w.commit().unwrap();
++        n += 1;
++    }
++    println!("WK commits {n}");
++}
+-- 
+2.54.0 (Apple Git-157)
+

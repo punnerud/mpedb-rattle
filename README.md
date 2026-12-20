@@ -16,7 +16,10 @@ Planning. Nothing is ported yet. The read-only study that this plan comes from i
 with today's baseline backend and call path every hot-path kernel is a net loss, and WAL decode is the
 only kernel that is free (it is cold). An optimizing backend and a leaf-call ABI come first.
 [docs/RFIX1.md](docs/RFIX1.md) turns BENCH0's plain-Rust speedups into five patches to mpedb
-([`patches/`](patches)), which come before any Rattle work.
+([`patches/`](patches)), which come before any Rattle work. [docs/WLOCK1.md](docs/WLOCK1.md) adds a
+sixth patch: on macOS the writer lock becomes a word in the shared mapping instead of a `flock`
+per transaction. It comes with a Lean proof of mutual exclusion, a bounded model checker and a
+SIGKILL soak.
 
 ## Plan
 
@@ -28,6 +31,15 @@ only kernel that is free (it is cold). An optimizing backend and a leaf-call ABI
    Together they take mpedb from 2.09x to 2.65x SQLite on point-insert, 6.16x to 7.10x on
    point-select, 2.00x to 2.48x on point-update and 1.90x to 2.13x on bulk-write (E cores, 15
    alternating rounds).
+   - **WLOCK1** ([docs/WLOCK1.md](docs/WLOCK1.md), `patches/0006`) then replaces the macOS
+     writer lock's `flock` pair with a CAS on a word in the lock area, `__ulock_wait` for waiting,
+     and a takeover from an owner the kernel reports gone. `flock` stays as the fallback.
+     - Measured on the P cores, 15 alternating rounds, against the series: mpedb/SQLite goes from
+       2.39x to 2.83x on point-insert, 2.26x to 2.72x on point-update, 1.64x to 1.94x on
+       contended-writes, and 1.43x to 1.85x with 4 writer processes.
+     - Mutual exclusion is proved in Lean for any number of processes. The rest is checked over
+       bounded configurations.
+
    The Rattle steps below start from mpedb with these patches, since every kernel will be
    measured against it.
 1. **Setup.** Pin mpedb (`MPEDB_COMMIT`, `tools/fetch-mpedb.sh`), get the native `rattle` from the fork's
@@ -42,7 +54,8 @@ only kernel that is free (it is cold). An optimizing backend and a leaf-call ABI
    build) with proofs in a separate job (see STUDY.md §6).
 
 Out of scope for now: shared memory across processes (mmap, robust mutexes, futexes), which Rattle can't
-express yet, and the binding crates.
+express yet, and the binding crates. WLOCK1's lock word is plain Rust in mpedb for this reason; its
+model and proof are in `wlock1/`.
 
 ## Layout
 
@@ -54,8 +67,9 @@ express yet, and the binding crates.
 | `tools/inventory.py` | the study's counting script: `python3 -I tools/inventory.py upstream > docs/inventory.json` |
 | `docs/STUDY.md` | the study |
 | `docs/BENCH0.md`, `bench0/` | the measurements before porting, and their code and scripts |
-| `patches/` | RFIX1: five plain-Rust speedups as patches to mpedb (`series`, `apply.sh`), under mpedb's licence |
+| `patches/` | patches to mpedb (`series`, `apply.sh`), under mpedb's licence: RFIX1's five plain-Rust speedups (0001-0005) and WLOCK1's macOS writer lock word (0006) |
 | `docs/RFIX1.md`, `rfix1/` | RFIX1's tests and measurements against SQLite, and the scripts that made the patches and ran them |
+| `docs/WLOCK1.md`, `wlock1/` | WLOCK1: the writer-lock study and design, the Lean proof (`wlock1/lean`), the model checker (`wlock1/model`), probes, test and benchmark scripts, and the 0006 commit message |
 
 ## Licensing
 

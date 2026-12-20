@@ -1,8 +1,13 @@
-# RFIX1 patches to mpedb
+# Patches to mpedb
 
-Five plain-Rust speedups that [BENCH0](../docs/BENCH0.md) §4-§5 measured or priced, turned into
-patches against mpedb at `MPEDB_COMMIT` (`70543d176049`). Commands and the raw numbers are in
-[docs/RFIX1.md](../docs/RFIX1.md).
+Patches against mpedb at `MPEDB_COMMIT` (`70543d176049`):
+
+- `0001`-`0005` (RFIX1): five plain-Rust speedups that [BENCH0](../docs/BENCH0.md) §4-§5 measured
+  or priced. Commands and the raw numbers are in [docs/RFIX1.md](../docs/RFIX1.md).
+- `0006` (WLOCK1): on macOS, the writer lock is a word in the shared mapping instead of a `flock`
+  per transaction. The design, the model, the proofs and the numbers are in
+  [docs/WLOCK1.md](../docs/WLOCK1.md); [the 0006 section](#0006-the-writer-lock-word-macos) below
+  is the summary.
 
 **Licence.** These patches are changes to mpedb and are under mpedb's licence
 (`LicenseRef-mpedb-1.0`, the `LICENSE` file of mpedb). They are not covered by anything else in
@@ -15,10 +20,11 @@ this repository. They are kept here, in the private repo, and have not been sent
 | `0003-meta-fewer-checksums.patch` | one meta-slot xxh3 per `newest_meta` instead of two, none in the pin recheck | `shm/pages.rs`, `shm/readers.rs`, `shm/tests.rs` |
 | `0004-btree-key-only-probes.patch` | page search probes check the key only; the match is decoded whole | `btree.rs`, `btree/tests.rs` |
 | `0005-sp-trace-once.patch` | `SP_TRACE` is read once per process, not with `getenv` on every root lookup | `engine/write.rs`, `engine/write/savepoint.rs` |
+| `0006-macos-writer-lock-word.patch` | macOS: the writer lock is a CAS on a word in the lock area, with `__ulock_wait` and a dead-owner takeover; `flock` stays as the fallback | `os.rs`, `shm.rs`, `shm/open.rs`, `shm/pages.rs`, `shm/tests.rs`, `tests/wlock_kill.rs` |
 
-Every patch applies to `MPEDB_COMMIT` on its own, and `series` lists them in an order in which they
-also apply one after the other (any order works: no two patches touch the same lines or each
-other's context). `apply.sh` applies them to `upstream/`:
+Every patch applies to `MPEDB_COMMIT` on its own (0006 too), and `series` lists them in an order in which they
+also apply one after the other (for 0001-0005 any order works: no two of them touch the same lines
+or each other's context; 0006 was made on top of the other five and goes last). `apply.sh` applies them to `upstream/`:
 
 ```sh
 tools/fetch-mpedb.sh                  # upstream/ at MPEDB_COMMIT
@@ -29,6 +35,8 @@ patches/apply.sh --am --dir <checkout>             # as commits, into another ch
 ```
 
 ## Results
+
+### RFIX1 (0001-0005)
 
 Measured with BENCH0's `mpedb-bench` cells on the E cores of an M3 Pro. Each arm was built
 separately: the pinned commit, each patch alone, and the series. There were 15 rounds with the arms
@@ -50,6 +58,32 @@ How to read the table:
   0005 on writes, and 0002, 0003 and 0004 on select.
 - 0002's +2.4 % cannot be told apart from noise in these runs. BENCH0 priced it at ~8 %.
   `docs/RFIX1.md` gives the daytime rerun command for a quieter measurement.
+
+### WLOCK1 (0006)
+
+Measured on the P cores of the same M3 Pro, in the window the user allowed for full use of the
+CPU. The arms were the series and the series plus 0006, built separately. There were 15 rounds
+with the arms alternating and SQLite as the control in each round, paired by round. All cells are
+the none class. Commands and every table are in [docs/WLOCK1.md](../docs/WLOCK1.md) §6.
+
+| cell | mpedb / SQLite, series | mpedb / SQLite, series + 0006 | 0006 over the series | p99 µs, series → + 0006 |
+|---|--:|--:|--:|--:|
+| point-insert | 2.39x | **2.83x** | +19 % [+16, +20] 15/15 | 7 → 6 |
+| point-update | 2.26x | **2.72x** | +20 % [+19, +23] 15/15 | 4 → 3 |
+| contended-writes (4 threads) | 1.64x | **1.94x** | +19 % [+16, +22] 15/15 | 399 → 14 |
+| 1 writer process | 2.20x | **2.66x** | +21 % [+20, +25] 15/15 | 5 → 4 |
+| 4 writer processes | 1.43x | **1.85x** | +30 % [+26, +39] 15/15 | 115 → 22 |
+| 16 writer processes | 1.41x | **1.69x** | +19 % [+12, +25] 15/15 | 1,252 → 2,769 |
+| 64 writer processes | 1.69x | 1.73x | +2 % [-2, +5] 12/15 | 17,190 → 6,299 |
+
+How to read the table:
+- The bracketed range is the minimum and maximum paired ratio, and the fraction is the number of
+  rounds in which 0006 beat the series.
+- These are P-core numbers. The series/SQLite ratios differ from RFIX1's E-core table above, so
+  compare within one table only.
+- In the multi-process cells SQLite runs as one writer at a time: all but one or two of its
+  processes wait for nearly the whole 5 s. Its throughput is comparable with mpedb's, but its
+  latency is not. p99 there is the worst child's.
 
 ## Per-patch notes
 
@@ -241,6 +275,34 @@ already use. Same output when it is set before the process starts, which is how 
 is used; setting it in the middle of a run no longer takes effect. No other `getenv` is left on the
 write path (the others are already `LazyLock`s or on open, compile or configuration paths).
 
+### 0006: the writer lock word (macOS)
+
+FLD-2 took `flock(LOCK_EX)` and `flock(LOCK_UN)` on `<db>.wlock` in every write transaction,
+about 16 % of a point write (WLOCK1 §2). 0006 replaces that pair with a word at lock-area offset
+136. The word packs pid, start time (ms) and 14 bits of `p_idversion`, which exec renews.
+
+- **Acquire and release.** Acquire is a CAS from 0; release is a CAS back, only by the owner. A
+  waiter sets a WAIT bit and sleeps in `__ulock_wait(UL_COMPARE_AND_WAIT64_SHARED)`, which is
+  looked up with `dlsym`. Every sleep has a timeout of 1 ms, doubling up to 16 ms.
+- **Takeover.** After a timed-out sleep with the word unchanged, the waiter asks the kernel about
+  the owner (`sysctl KERN_PROC_PID`, `PROC_PIDUNIQIDENTIFIERINFO`). It takes the word over, by a CAS
+  from exactly the word it judged, only if the owner is definitely gone:
+  - the pid does not exist, or
+  - it is a zombie, or
+  - its start time or idversion differs.
+
+  Every error counts as alive. DIRTY then decides on recovery as before.
+- **Kept from FLD-2.** The process-local ERRORCHECK mutex stays, now keyed by the database file
+  rather than the sidecar.
+- **Older builds.** Each process holds `flock(LOCK_SH)` from its first write until it detaches. An
+  older build's `LOCK_EX` therefore waits instead of racing.
+- **Format.** The protocol is frozen at format time by the marker `"WLK1"` at offset 128. Older
+  files, private mappings, `MPEDB_WLOCK_FLOCK=1` and every OS but macOS keep FLD-2;
+  `FORMAT_VERSION` is unchanged.
+
+The design, its promises, the Lean proof, the model checker and what each covers are in
+[docs/WLOCK1.md](../docs/WLOCK1.md) §3-§4.
+
 ## Tests run
 
 Every patch alone, and the series, were tested with `rfix1/check.sh`:
@@ -272,3 +334,25 @@ The tests the patches add, all passing:
 
 Each new test of 0001, 0003 and 0004 was also run against a deliberately broken version of its
 patch, and failed as it should. Those mutants are listed in the per-patch notes above.
+
+0006 was tested on top of the series with `wlock1/check.sh wlock1 full`, `wlock1/crash.sh wlock1`
+and `wlock1/mutants.sh`:
+- clippy `-D warnings` on everything listed above, with clippy 0.1.96 and 0.1.100;
+- clippy on `mpedb-core` for Linux (musl), Windows (gnu) and wasm. The new code is macOS-only and
+  is not compiled for those targets;
+- the test suites of all eight crates. All passed: 1,339 `mpedb` tests, 146 `mpedb-core` tests and
+  223 `mpedb-types` tests, with 0 failures;
+- a 30-second soak in release in which 8 writer processes are SIGKILLed while they hold the lock:
+  3,153 commits and 122 kills, with nothing lost or duplicated;
+- the FLD-2 fallback (`MPEDB_WLOCK_FLOCK=1`);
+- the nine crash harnesses as above, plus `stress --mode incr` with 8 writer processes;
+- the long-haul differential tests, as above.
+
+It adds 17 tests:
+- 7 in `os::word_lock::tests`: the encoding, the liveness answers, mutual exclusion and takeover;
+- 8 in `shm::tests::wlock1`: new and old files, mixed builds, the DIRTY outcomes of a takeover, a
+  live owner, a stale word of its own, two paths to one file, and threads;
+- 2 in `tests/wlock_kill.rs`: SIGKILL while holding, and exec while holding.
+
+Nine mutants of 0006 were each killed by their own test. The full list is in
+[docs/WLOCK1.md](../docs/WLOCK1.md) §5.

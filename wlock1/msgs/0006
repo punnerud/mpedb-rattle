@@ -1,0 +1,62 @@
+macOS: take the writer lock with a word in the mapping, not flock.
+
+FLD-2 takes flock(LOCK_EX) and flock(LOCK_UN) on the sidecar in every
+write transaction. The pair is two system calls; in a sampled profile on
+an M3 Pro it was 16.3 % of a point insert and 16.5 % of a point update.
+
+The lock is now one 64-bit word in the lock area (offset 136). It holds
+nothing, or the process image that owns it: pid, start time (ms, from
+sysctl KERN_PROC_PID) and the low 14 bits of p_idversion, which exec
+renews. Acquire is one CAS from 0, release one CAS back, only by the
+owner. A waiter sets a WAIT bit and sleeps with
+__ulock_wait(UL_COMPARE_AND_WAIT64_SHARED), which keys on the mapped
+object and so is woken across processes; every sleep has a timeout, so
+no wake is load-bearing. After a timed-out sleep with the word unchanged
+it asks the kernel about the owner, and takes the word over, by a CAS
+from exactly the word it judged, only if the owner is definitely gone: no
+such pid, a zombie, another start time, or another idversion. Any error
+or unreadable answer counts as alive. The DIRTY word then decides on
+recovery exactly as after a dead flock holder.
+
+The process-local ERRORCHECK mutex stays. Its registry is keyed by the
+database file's (dev, ino) instead of the sidecar's, because a word that
+names this process while the mutex is free is taken as left by a
+previous image (an exec whose idversion bits collide), and that needs
+one mutex per database per process, also through two paths to one file.
+
+Each process takes flock(LOCK_SH) on the sidecar at its first write and
+keeps it until it detaches, so an older build, which takes LOCK_EX per
+transaction, is excluded instead of racing. It waits until every new
+process has detached.
+
+The protocol is frozen at format in LA_WLOCK_PROTO (offset 128, "WLK1").
+Older files, private mappings and files formatted with MPEDB_WLOCK_FLOCK
+set keep FLD-2; FORMAT_VERSION is unchanged. The boot reinit leaves the
+word alone: a pre-reboot owner is gone by its start time, and a boot id
+that only looks changed must not free a live writer's lock. Linux,
+Windows and wasm are unchanged.
+
+New tests cover the encoding, the liveness answers (zombie, reaped,
+reused pid, exec, another user's pid), takeover and its DIRTY outcomes,
+a live owner never taken over, the FLD-2 fallback and mixed builds, two
+paths to one file, and two multi-process tests: writers SIGKILLed while
+they hold the lock lose and duplicate no commit, and a writer that execs
+holding the lock releases it.
+
+Measured on an M3 Pro (P cores, none class, tmpfs), 15 rounds with
+the arms alternating, the series with and without this patch, paired
+by round, against SQLite 3.45 as the control:
+
+  cell                    mpedb/SQLite before  after   change
+  point-insert            2.39x                2.83x   +19 %
+  point-update            2.26x                2.72x   +20 %
+  contended-writes (4 t)  1.64x                1.94x   +19 %
+  1 writer process        2.20x                2.66x   +21 %
+  4 writer processes      1.43x                1.85x   +30 %
+  16 writer processes     1.41x                1.69x   +19 %
+  64 writer processes     1.69x                1.73x    +2 %
+
+p99 falls in contended-writes (399 -> 14 us) and at 4 processes
+(115 -> 22 us), and rises at 16 processes (1.25 -> 2.77 ms): one
+waiter is woken per release, and a returning releaser can take the
+word first.

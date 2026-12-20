@@ -7,3 +7,5 @@ scratch/
 __pycache__/
 # generated from upstream/ by bench0/gen-rref.sh (verbatim mpedb code, kept out of this repo)
 /bench0/src/rref.rs
+# Lean build output of wlock1/lean (lake build)
+/wlock1/lean/.lake/

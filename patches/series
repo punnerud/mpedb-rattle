@@ -3,3 +3,4 @@
 0003-meta-fewer-checksums.patch
 0004-btree-key-only-probes.patch
 0005-sp-trace-once.patch
+0006-macos-writer-lock-word.patch

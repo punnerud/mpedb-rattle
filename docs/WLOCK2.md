@@ -3,9 +3,10 @@
 Patch `patches/0007-macos-writer-lock-queue.patch`, on top of 0001-0006. It is meant to remove the p99
 regression that [WLOCK1](WLOCK1.md) (patch 0006) left at many writers.
 
-**Status.** Designed, implemented, tested at small scale, model-checked within bounds, and the mutual
-exclusion proved in Lean. **The effect on latency and throughput is not measured.** Other jobs were
-running, so any number taken now would have been wrong. §9 has the commands.
+**Status.** Designed, implemented, tested, model-checked within bounds, and the mutual exclusion proved in
+Lean. **Measured on GitHub-hosted macOS runners (§8): at 16 writers p99 is 0.30x `flock`'s and 0.35x 0006's,
+in every one of 60 rounds on 4 machines, with throughput unchanged within the noise. At 2 writers throughput
+is 0.89x 0006's.** Not yet measured on a Mac of our own.
 
 ## 1. The regression
 
@@ -250,10 +251,38 @@ group that is killed afterwards. Two things came out of this:
 (1.9 to 10 s on P cores, 21 to 22 s on E cores; 0007 1.5 to 9 s and 20 to 22 s), so that is the test and the
 machine, not the queue.
 
-## 8. Not proved, not measured, and known limits
+## 8. Measured (GitHub-hosted macOS runners)
 
-- **No performance number.** p99, p99.9 and throughput of 0007 are unknown. The trace and the simulation
-  say why it should help, not that it does.
+`.github/workflows/wlock2-bench.yml`, run 50685800152: four `macos-15` runners at once (Apple M1, virtual,
+3 cores, macOS 15.8), 15 rounds each, every arm at 1, 2, 4, 8 and 16 writer processes in every round, in an
+order that rotates; 1,200 of 1,200 runs ok. Ratios are paired within one round on one machine; "pooled" is
+the median over all 60 rounds with a 95 % bootstrap interval (rounds resampled within machines). Raw
+summaries: `wlock2/results/github-2026-12-20/`. A shared virtual machine with 3 cores: 16 processes are
+oversubscribed and the absolute numbers are this machine's, so read the ratios.
+
+| writers | p99, 0007 / `flock` | p99, 0007 / 0006 | throughput, 0007 / 0006 | throughput, 0007 / `flock` |
+|--:|--:|--:|--:|--:|
+| 1 | 0.84x [0.80, 0.86] | 1.00x [0.98, 1.01] | 1.00x [0.99, 1.01] | 1.26x [1.25, 1.27] |
+| 2 | 0.61x [0.56, 0.63] | 0.50x [0.46, 0.53] | **0.89x [0.88, 0.93]** | 1.05x [1.02, 1.09] |
+| 4 | 0.34x [0.32, 0.36] | 0.43x [0.38, 0.48] | 1.03x [1.01, 1.08] | 1.00x [0.93, 1.03] |
+| 8 | 0.31x [0.27, 0.34] | 0.36x [0.33, 0.37] | 1.07x [1.03, 1.10] | 1.02x [0.98, 1.09] |
+| 16 | **0.30x [0.26, 0.32]** | **0.35x [0.33, 0.39]** | 1.02x [0.97, 1.05] | 0.97x [0.91, 1.05] |
+
+- **p99 at 2 to 16 writers:** 0007 is better than both `flock` and 0006 in all 60 rounds at every N. The four
+  machines agree: at 16 writers their medians are 0.26x to 0.35x of `flock`'s.
+- **p99.9 at 16 writers:** 0.19x `flock`'s and 0.27x 0006's, 60 of 60 rounds.
+- **Fairness:** operations of the busiest process over the least busy one, at 16 writers: 1.08 (0007),
+  1.14 (0006), 1.18 (`flock`).
+- **Throughput:** the same as 0006 within the noise from 4 writers up, and 0.89x at 2 writers.
+- **The question of §10 is answered for these machines:** p99 at 16 writers is well below `flock`'s, and
+  throughput is not below 0006's there. The cost at 2 writers is new and is listed in §9.
+- A first run on one runner (50684622559) gave the same picture: p99 at 16 writers 0.31x `flock`'s, 15 of 15 rounds.
+
+## 9. Not proved, and known limits
+
+- **Measured only on shared virtual machines** (§8). No run yet on a Mac of our own, with P and E cores.
+- **2 writers lose throughput:** 0.89x 0006's [0.88, 0.93]. A woken waiter that holds back for a reservation
+  costs more than it saves when only one other writer competes.
 - 50 µs, 20 µs and "every 16th" come from WLOCK1's probes of wake-up and section times. They are not tuned.
 - A kill among three queued 0007 processes is decided with 2 slots, not with 3 (§6).
 - The bound has been checked for at most 3 processes and 3 slots. For more it rests on `Order.bounded_bypass`
@@ -269,7 +298,7 @@ machine, not the queue.
 - A hung or stopped *owner* still blocks everybody, as with `flock` and 0006.
 - The trace tool and the simulator are models of 0006's loop and of the designs. They do not run 0007.
 
-## 9. When the machine is free
+## 10. When the machine is free
 
 ```sh
 # 1. the comparison: flock, 0006, 0007, SQLite at 1, 2, 4, 8, 16 processes; 15 rounds, about 30 minutes
@@ -291,14 +320,14 @@ macOS runners at once, and `wlock2/bench/combine.py` puts them together (started
 16 processes are oversubscribed and absolute numbers differ from a Mac of one's own; the ratios between arms in the
 same round on the same machine are the result: per machine, and pooled with a bootstrap interval. The summary is on the run's page and in its artifact.
 
-The question to answer is whether 0007's p99 at 16 processes is at or below `flock`'s, with throughput not
+The question to answer was whether 0007's p99 at 16 processes is at or below `flock`'s, with throughput not
 below 0006's. If it is not, the three constants are the first thing to try. If the throughput loss is the
 problem, "woken waiters spin again" is a two-line change to 0006 to compare against.
 
 Latencies are written out by `wlock2/bench/stress-lat.patch`, applied to all three mpedb arms alike and not
 part of 0007. SQLite's control (`wlock2/bench/sqlite-incr`) writes the same.
 
-## 10. Where things are
+## 11. Where things are
 
 | rule | Rust (`os/word_queue.rs`) | model checker mutant | Rust mutant (`wlock2/mutants.py`) |
 |---|---|---|---|

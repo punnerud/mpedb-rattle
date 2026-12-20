@@ -9,7 +9,7 @@ Patches against mpedb at `MPEDB_COMMIT` (`70543d176049`):
   [docs/WLOCK1.md](../docs/WLOCK1.md); [the 0006 section](#0006-the-writer-lock-word-macos) below
   is the summary.
 - `0007` (WLOCK2): on macOS, writers that wait for that word queue up behind it, against 0006's p99 at
-  many writers. Goes on top of 0006. **Its effect is not measured yet.** See
+  many writers. Goes on top of 0006. Measured on GitHub-hosted M1 runners: p99 at 16 writers 0.30x `flock`'s, 0.35x 0006's; 0.89x 0006's throughput at 2 writers. See
   [docs/WLOCK2.md](../docs/WLOCK2.md).
 
 **Licence.** These patches are changes to mpedb and are under mpedb's licence

@@ -48,7 +48,9 @@ obligation generated and proved with Kani, and two rRETL lenses in AnTT for the 
      - Mutual exclusion is proved in Lean for any number of processes whatever the queue holds, and
        bounded bypass is checked for up to 3 processes. All tests and crash harnesses pass, and 14
        planted faults are caught.
-     - **Not measured yet.** Its effect on p99 and throughput is unknown.
+     - Measured on four GitHub-hosted M1 runners, 60 paired rounds: at 16 writers p99 is 0.30x `flock`'s
+       and 0.35x 0006's in every round, throughput unchanged within the noise; at 2 writers throughput is
+       0.89x 0006's. Not yet measured on a Mac of our own.
 
    The Rattle steps below start from mpedb with these patches, since every kernel will be
    measured against it.
@@ -93,7 +95,7 @@ model and proof are in `wlock1/`.
 | `docs/RFIX1.md`, `rfix1/` | RFIX1's tests and measurements against SQLite, and the scripts that made the patches and ran them |
 | `docs/FFIC1.md`, `ffic1/` | FFIC1: composing proofs across the boundary. The Rattle crate `kc` with its contracts and lenses (`ffic1/rattle/kc`), the Rust side over mpedb (`ffic1/rust`), the generators (`ffic1/gen`), the Kani proofs (`ffic1/kani`), the combined program and its differential tests (`ffic1/prog`), the fault injection (`ffic1/faults`) |
 | `docs/WLOCK1.md`, `wlock1/` | WLOCK1: the writer-lock study and design, the Lean proof (`wlock1/lean`), the model checker (`wlock1/model`), probes, test and benchmark scripts, and the 0006 commit message |
-| `docs/WLOCK2.md`, `wlock2/` | WLOCK2: the wake-up trace and simulator, the Lean proof (`wlock2/lean`), the model checker (`wlock2/model`), tests, crash and planted-fault scripts, and the benchmark not yet run (`wlock2/bench`) |
+| `docs/WLOCK2.md`, `wlock2/` | WLOCK2: the wake-up trace and simulator, the Lean proof (`wlock2/lean`), the model checker (`wlock2/model`), tests, crash and planted-fault scripts, the benchmark (`wlock2/bench`, also as a GitHub workflow) and its results (`wlock2/results`) |
 
 ## Licensing
 

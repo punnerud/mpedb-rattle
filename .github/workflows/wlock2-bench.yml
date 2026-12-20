@@ -1,4 +1,4 @@
-# WLOCK2's final comparison (docs/WLOCK2.md §9) on GitHub-hosted macOS runners: flock, 0006, 0007 and
+# WLOCK2's final comparison (docs/WLOCK2.md §10) on GitHub-hosted macOS runners: flock, 0006, 0007 and
 # SQLite at 1, 2, 4, 8 and 16 writer processes, rounds paired, on 4 machines at once; a last job puts them
 # together (combine.py). Started by hand only.
 # A hosted runner is a shared virtual machine with 3 cores, so its absolute numbers are not this
@@ -84,7 +84,9 @@ jobs:
         run: |
           dirs=$(ls -d artifacts/wlock2-bench-*/runs/wlock2-day 2>/dev/null | sort)
           [ -n "$dirs" ] || { echo "no machine finished"; exit 1; }
-          python3 -I wlock2/bench/combine.py combined $dirs | tee combined/machines.md
+          mkdir -p combined
+          python3 -I wlock2/bench/combine.py combined $dirs > machines.md
+          mv machines.md combined/
           python3 -I wlock2/bench/summarize.py combined > combined/summary.md
           { cat combined/machines.md; echo; cat combined/summary.md; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

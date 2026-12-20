@@ -1,0 +1,279 @@
+From aa45706db9b5a04badb69d35c83142c86c9bad1a Mon Sep 17 00:00:00 2001
+From: Morten Punnerud-Engelstad <morten@punnerud.net>
+Date: Sun, 20 Dec 2026 12:00:00 +0100
+Subject: [PATCH 3/5] Validate one meta slot per newest_meta, and none in the
+ pin recheck.
+
+A point-select read the meta slots three times, two xxh3 each: the schema
+gate's newest_meta, the pin, and the pin's recheck after the SeqCst fence.
+
+newest_meta_gated now first validates only the slot whose raw txn word is
+higher, and answers if that slot is within the gate and the other slot's
+word, loaded after the validation, is below its txn_id. The other slot
+could only change the two-slot answer by validating with a higher txn_id,
+and its txn_id is that word. Equal words, a failed checksum or a word past
+the gate run the two-slot read unchanged.
+
+The recheck first asks whether the pinned slot still holds the pinned
+txn_id and the other slot's word is below it. Every commit stores the txn
+word of the slot it publishes first and the checksum last, so a newer
+commit, finished or in flight, moves a word. The words are loaded after
+the reader's fence, where the full recheck loads the checksums, and the
+fence pairing of design/DESIGN.md section 4.3 makes them visible exactly
+when the checksums are. A word that says anything else sends the reader
+to the full recheck, never to a re-pin by itself, so a torn slot costs the
+slow path and cannot make a reader spin. Every snapshot handed out is
+still a copy validated by read_meta_slot.
+
+Two new shm tests: every byte of both slots flipped three ways under five
+gates must give the two-slot read's answer, refusal included; and a torn
+slot, a moved word, equal words and a newer commit must all fail the fast
+recheck, with claim_and_pin pinning the newest whole commit.
+
+mpedb-bench, M3 Pro E cores, median of 15 rounds paired against the
+unpatched build: point-select +7.2 % (11 of 15).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/mpedb-core/src/shm/pages.rs   |  85 +++++++++++++++++++++
+ crates/mpedb-core/src/shm/readers.rs |   5 ++
+ crates/mpedb-core/src/shm/tests.rs   | 107 +++++++++++++++++++++++++++
+ 3 files changed, 197 insertions(+)
+
+diff --git a/crates/mpedb-core/src/shm/pages.rs b/crates/mpedb-core/src/shm/pages.rs
+index cab931d..75b6f7d 100644
+--- a/crates/mpedb-core/src/shm/pages.rs
++++ b/crates/mpedb-core/src/shm/pages.rs
+@@ -261,6 +261,9 @@ impl Shm {
+     }
+ 
+     pub(super) fn newest_meta_gated(&self, gate: u64) -> Result<MetaSnapshot> {
++        if let Some(m) = self.newest_meta_one_checksum(gate) {
++            return Ok(m);
++        }
+         let a = self.read_meta_slot(META_PAGE_A).filter(|m| m.txn_id <= gate);
+         let b = self.read_meta_slot(META_PAGE_B).filter(|m| m.txn_id <= gate);
+         match (a, b) {
+@@ -272,6 +275,88 @@ impl Shm {
+         }
+     }
+ 
++    /// A slot's raw `M_TXN_ID` word — no checksum, so no claim that the slot
++    /// is whole; only what the commit protocol says about the word itself.
++    #[inline]
++    fn meta_txn_word(&self, slot: u64) -> u64 {
++        self.atomic_u64(Self::meta_off(slot) + M_TXN_ID).load(Ordering::Acquire)
++    }
++
++    /// [`newest_meta_gated`](Self::newest_meta_gated)'s common case at one
++    /// xxh3 instead of two: validate only the slot whose txn word is higher,
++    /// and answer only if the other slot's word, loaded AFTER that, is still
++    /// lower than the validated `txn_id`. Anything else — equal words (the
++    /// genesis pair, a fresh WAL recovery), a newest slot that fails its
++    /// checksum, one past the gate — is `None`, and the caller runs the
++    /// two-slot read unchanged.
++    ///
++    /// Same answer as the two-slot read (§4.1). That read returns the
++    /// highest-`txn_id` slot that validates within the gate; this one returns
++    /// a slot that validates within the gate while the other slot's word is
++    /// below it. The other slot can only change the two-slot answer by
++    /// validating with a higher `txn_id`, and its `txn_id` IS that word —
++    /// read once more by `read_meta_slot`, where a lower word either fails
++    /// the checksum or loses the comparison. Both reads look at the two slots
++    /// at different instants; this one looks at the other slot later, so it
++    /// sees no older a state than the two-slot read would.
++    ///
++    /// Damage keeps its answer too, because nothing here trusts an
++    /// unvalidated word for more than "skip the fast path": the slot that is
++    /// returned passed `read_meta_slot` exactly as before, a torn or
++    /// scribbled other slot is ignored by both reads unless it validates, and
++    /// a garbage HIGH word on a torn slot makes it the one validated here,
++    /// fail, and send the call to the two-slot read.
++    fn newest_meta_one_checksum(&self, gate: u64) -> Option<MetaSnapshot> {
++        let (wa, wb) = (self.meta_txn_word(META_PAGE_A), self.meta_txn_word(META_PAGE_B));
++        let (first, other) = match wa.cmp(&wb) {
++            std::cmp::Ordering::Greater => (META_PAGE_A, META_PAGE_B),
++            std::cmp::Ordering::Less => (META_PAGE_B, META_PAGE_A),
++            std::cmp::Ordering::Equal => return None,
++        };
++        if wa.max(wb) > gate {
++            return None;
++        }
++        let m = self.read_meta_slot(first).filter(|m| m.txn_id <= gate)?;
++        (self.meta_txn_word(other) < m.txn_id).then_some(m)
++    }
++
++    /// The pin recheck's question (§4.3 step 4) — "is the commit I pinned
++    /// still the newest?" — answered from the two raw txn words, with no
++    /// checksum. `true` only if the pinned slot still holds the pinned
++    /// `txn_id` and the other slot's word is below it; `false` means "ask
++    /// again with `newest_meta`", never "re-pin", so a damaged slot can cost
++    /// the slow recheck and nothing else.
++    ///
++    /// Why `true` is enough (design/DESIGN.md §4.1, §4.3):
++    /// - every commit publishes through `write_meta_slot`, whose FIRST store
++    ///   is the slot's txn word and whose last is the checksum, and it writes
++    ///   the slot that does NOT hold the newest commit. A commit newer than
++    ///   `meta` — finished or still in flight — has therefore raised the
++    ///   other slot's word above `meta.txn_id`, or (two commits on) the
++    ///   pinned slot's word away from it.
++    /// - the race the recheck exists for is a writer W whose reader-table
++    ///   scan missed our pin. W can only reuse a page of our snapshot if the
++    ///   commit after ours freed it, so that commit was published before W
++    ///   took the lock. The paired SeqCst fences put W's fence before ours,
++    ///   which makes every store that happens-before W's fence visible to
++    ///   loads after our fence: that commit's checksum — what the full
++    ///   recheck relies on — and its txn word, stored earlier by the same
++    ///   writer, alike. We load the words after our fence.
++    /// - a torn slot is one whose word moved and whose checksum did not:
++    ///   it reads as "newer" and sends us to the full recheck, which skips
++    ///   it as before. A word can only look unchanged while the slot body
++    ///   changed if something wrote the meta page outside the commit
++    ///   protocol; then the full recheck would see a checksum failure on a
++    ///   slot we already validated and hold a copy of — and the same damage
++    ///   arriving a moment after the full recheck would go unseen by it, so
++    ///   the outcome is one the full recheck permits too. Nothing read here
++    ///   is handed out: the pinned `MetaSnapshot` is the copy validated at
++    ///   pin time.
++    pub(super) fn pin_still_newest(&self, meta: &MetaSnapshot) -> bool {
++        self.meta_txn_word(meta.slot) == meta.txn_id
++            && self.meta_txn_word(1 - meta.slot) < meta.txn_id
++    }
++
+     /// Ignore the durability gate (used by recovery under the writer lock).
+     pub(super) fn newest_meta_ungated(&self) -> Result<MetaSnapshot> {
+         let a = self.read_meta_slot(META_PAGE_A);
+diff --git a/crates/mpedb-core/src/shm/readers.rs b/crates/mpedb-core/src/shm/readers.rs
+index d11c896..2a8aa3b 100644
+--- a/crates/mpedb-core/src/shm/readers.rs
++++ b/crates/mpedb-core/src/shm/readers.rs
+@@ -71,6 +71,11 @@ impl Shm {
+             // forbids the store-buffering outcome where our pin store and the
+             // writer's reader-table scan both pass each other.
+             fence(Ordering::SeqCst);
++            // Recheck without a checksum when the two txn words already say
++            // no commit landed (`pin_still_newest`); otherwise, the full one.
++            if self.pin_still_newest(&meta) {
++                return Ok((idx, word, meta));
++            }
+             match self.newest_meta() {
+                 Ok(recheck) if recheck.txn_id == meta.txn_id => {
+                     return Ok((idx, word, meta));
+diff --git a/crates/mpedb-core/src/shm/tests.rs b/crates/mpedb-core/src/shm/tests.rs
+index 83d0160..6bc8a4f 100644
+--- a/crates/mpedb-core/src/shm/tests.rs
++++ b/crates/mpedb-core/src/shm/tests.rs
+@@ -966,3 +966,110 @@
+         assert!(shm.page(pg + 2).unwrap().iter().all(|&b| b == 0x33));
+         wal_cleanup(&p);
+     }
++
++    /// Flip `mask` into the byte at `off` of meta slot `slot`, through the
++    /// slot's own atomic words (the mapping is shared memory: no plain
++    /// stores). Flipping twice restores it.
++    fn meta_flip(shm: &Shm, slot: u64, off: usize, mask: u8) {
++        let word = shm.atomic_u64(Shm::meta_off(slot) + (off & !7));
++        word.fetch_xor(u64::from(mask) << (8 * (off & 7)), Ordering::AcqRel);
++    }
++
++    /// Slots A = txn 2 (newest), B = txn 1, both whole.
++    fn open_two_commits(name: &str) -> (Shm, std::path::PathBuf) {
++        let (shm, p) = open_test(name);
++        let m0 = shm.newest_meta().unwrap();
++        let m1 = MetaSnapshot { txn_id: 1, catalog_root: 11, ..m0 };
++        let s1 = shm.write_meta_slot(m0.slot, &m1);
++        let m2 = MetaSnapshot { txn_id: 2, catalog_root: 22, ..m0 };
++        let s2 = shm.write_meta_slot(s1, &m2);
++        assert_eq!((s1, s2), (META_PAGE_B, META_PAGE_A));
++        (shm, p)
++    }
++
++    /// The two-slot read the one-checksum path stands in for, verbatim.
++    fn newest_meta_two_slots(shm: &Shm, gate: u64) -> Option<MetaSnapshot> {
++        let a = shm.read_meta_slot(META_PAGE_A).filter(|m| m.txn_id <= gate);
++        let b = shm.read_meta_slot(META_PAGE_B).filter(|m| m.txn_id <= gate);
++        match (a, b) {
++            (Some(a), Some(b)) => Some(if a.txn_id >= b.txn_id { a } else { b }),
++            (Some(m), None) | (None, Some(m)) => Some(m),
++            (None, None) => None,
++        }
++    }
++
++    /// Hostile and torn meta bytes against the one-checksum newest read:
++    /// every byte of both slots' checksummed region and checksum, three
++    /// flips each, every gate — the answer must be the two-slot read's,
++    /// refusal included. That covers a damaged newest slot (fall back to the
++    /// older), both damaged (refuse), a garbage high txn word (validate it,
++    /// fail, fall back) and the gate.
++    #[test]
++    fn one_checksum_newest_meta_matches_the_two_slot_read_on_damage() {
++        let (shm, p) = open_two_commits("meta-one-checksum");
++        let gates = [0u64, 1, 2, 3, u64::MAX];
++        for g in gates {
++            assert_eq!(shm.newest_meta_gated(g).ok(), newest_meta_two_slots(&shm, g), "whole, gate {g}");
++        }
++        let mut fast_refused = 0;
++        for slot in [META_PAGE_A, META_PAGE_B] {
++            for off in 0..M_CHECKSUM + 8 {
++                for mask in [0x01u8, 0x80, 0xff] {
++                    meta_flip(&shm, slot, off, mask);
++                    for g in gates {
++                        let want = newest_meta_two_slots(&shm, g);
++                        assert_eq!(
++                            shm.newest_meta_gated(g).ok(),
++                            want,
++                            "slot {slot} byte {off} ^{mask:#x}, gate {g}"
++                        );
++                        fast_refused += usize::from(want.is_none());
++                    }
++                    meta_flip(&shm, slot, off, mask);
++                }
++            }
++        }
++        assert!(fast_refused > 0, "some gate must leave no valid slot");
++        // Both slots damaged: refused, never a slot that did not validate.
++        meta_flip(&shm, META_PAGE_A, M_CATALOG_ROOT, 0x40);
++        meta_flip(&shm, META_PAGE_B, M_CHECKSUM, 0x40);
++        assert!(matches!(shm.newest_meta(), Err(Error::Corrupt(_))));
++        std::fs::remove_file(&p).unwrap();
++    }
++
++    /// The checksum-free pin recheck may only say "still newest" when the
++    /// words say so, and a torn slot must cost the full recheck, not a
++    /// livelock: a writer killed after its first store leaves slot B with
++    /// txn word 3 and txn 1's checksum, and readers must keep pinning 2.
++    #[test]
++    fn pin_recheck_without_checksum_refuses_what_it_must() {
++        let (shm, p) = open_two_commits("meta-pin-recheck");
++        let m2 = shm.newest_meta().unwrap();
++        assert_eq!((m2.txn_id, m2.slot), (2, META_PAGE_A));
++        assert!(shm.pin_still_newest(&m2));
++        // a newer commit in flight: its first store is the word
++        shm.atomic_u64(Shm::meta_off(META_PAGE_B) + M_TXN_ID).store(3, Ordering::Release);
++        assert!(!shm.pin_still_newest(&m2), "in-flight commit must send us to the full recheck");
++        assert_eq!(shm.newest_meta().unwrap().txn_id, 2, "the torn slot does not validate");
++        let (idx, word, pinned) = shm.claim_and_pin().unwrap();
++        assert_eq!(pinned.txn_id, 2, "pins the newest whole commit, and terminates");
++        assert!(shm.release_slot(idx, word));
++        // the pinned slot's own word moved (two commits on): not newest
++        shm.atomic_u64(Shm::meta_off(META_PAGE_B) + M_TXN_ID).store(1, Ordering::Release);
++        assert!(shm.pin_still_newest(&m2));
++        shm.atomic_u64(Shm::meta_off(META_PAGE_A) + M_TXN_ID).store(4, Ordering::Release);
++        assert!(!shm.pin_still_newest(&m2));
++        // equal words (a fresh WAL recovery writes both slots alike): full recheck
++        shm.atomic_u64(Shm::meta_off(META_PAGE_A) + M_TXN_ID).store(2, Ordering::Release);
++        shm.atomic_u64(Shm::meta_off(META_PAGE_B) + M_TXN_ID).store(2, Ordering::Release);
++        assert!(!shm.pin_still_newest(&m2));
++        // a whole newer commit: the full recheck re-pins to it
++        shm.atomic_u64(Shm::meta_off(META_PAGE_B) + M_TXN_ID).store(1, Ordering::Release);
++        let m3 = MetaSnapshot { txn_id: 3, catalog_root: 33, ..m2 };
++        shm.write_meta_slot(m2.slot, &m3);
++        assert!(!shm.pin_still_newest(&m2));
++        let (idx, word, pinned) = shm.claim_and_pin().unwrap();
++        assert_eq!(pinned, MetaSnapshot { slot: META_PAGE_B, ..m3 });
++        assert!(shm.release_slot(idx, word));
++        std::fs::remove_file(&p).unwrap();
++    }
+-- 
+2.54.0 (Apple Git-157)
+

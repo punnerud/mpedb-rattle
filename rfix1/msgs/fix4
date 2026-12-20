@@ -1,0 +1,23 @@
+Probe keys only in the page search, and decode the match whole.
+
+Every probe of the binary search decoded the probed cell's value part
+through leaf_cell or branch_cell, though only the matched cell is used.
+key_at now checks what the key needs, the cell offset, the length prefix
+and the key inside the page, with the same errors, and search decodes the
+matched cell whole before it returns, so every caller sees the match as
+validated as before. Descents take their child from branch_child and
+values are read through leaf_cell, both unchanged.
+
+What a search no longer reports is damage in the value part of a cell it
+passed over. It only ever saw that by the luck of the cell being on that
+key's probe path; the cells off the path were never checked by a search.
+
+Two new btree tests: every offset of a real branch and leaf page flipped
+three ways, against the old decode-every-probe search, for no panic, no
+new refusal, the same answers, matches decoded whole, and clean keys on
+the path wherever only the old search refused; and damage to the matched
+cell or to the first probe refused by get, value_loc, insert-only, upsert
+and delete.
+
+mpedb-bench, M3 Pro E cores, median of 15 rounds paired against the
+unpatched build: point-select +6.7 % (13 of 15).

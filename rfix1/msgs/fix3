@@ -1,0 +1,30 @@
+Validate one meta slot per newest_meta, and none in the pin recheck.
+
+A point-select read the meta slots three times, two xxh3 each: the schema
+gate's newest_meta, the pin, and the pin's recheck after the SeqCst fence.
+
+newest_meta_gated now first validates only the slot whose raw txn word is
+higher, and answers if that slot is within the gate and the other slot's
+word, loaded after the validation, is below its txn_id. The other slot
+could only change the two-slot answer by validating with a higher txn_id,
+and its txn_id is that word. Equal words, a failed checksum or a word past
+the gate run the two-slot read unchanged.
+
+The recheck first asks whether the pinned slot still holds the pinned
+txn_id and the other slot's word is below it. Every commit stores the txn
+word of the slot it publishes first and the checksum last, so a newer
+commit, finished or in flight, moves a word. The words are loaded after
+the reader's fence, where the full recheck loads the checksums, and the
+fence pairing of design/DESIGN.md section 4.3 makes them visible exactly
+when the checksums are. A word that says anything else sends the reader
+to the full recheck, never to a re-pin by itself, so a torn slot costs the
+slow path and cannot make a reader spin. Every snapshot handed out is
+still a copy validated by read_meta_slot.
+
+Two new shm tests: every byte of both slots flipped three ways under five
+gates must give the two-slot read's answer, refusal included; and a torn
+slot, a moved word, equal words and a newer commit must all fail the fast
+recheck, with claim_and_pin pinning the newest whole commit.
+
+mpedb-bench, M3 Pro E cores, median of 15 rounds paired against the
+unpatched build: point-select +7.2 % (11 of 15).

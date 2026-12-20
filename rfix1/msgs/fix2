@@ -1,0 +1,15 @@
+Compare nine-byte keys inline in the page search.
+
+keycode makes nine bytes of an INT, TIMESTAMP, DATE, TIME or FLOAT key: a
+tag byte and a big-endian u64. That is the key of almost every row tree,
+and the binary search compared it with <[u8]>::cmp, a call into memcmp.
+key_cmp compares two nine-byte keys as (u8, u64 big-endian), which is the
+same order, and every other length as before.
+
+A new btree test holds key_cmp to <[u8]>::cmp on every pair of about 2 500
+keys: the extremes at each byte position at lengths 8, 9 and 10, real
+keycode INT keys, and random nine-byte keys.
+
+mpedb-bench, M3 Pro E cores, median of 15 rounds paired against the
+unpatched build: point-select +2.4 % (11 of 15), inside the
+noise of these runs.

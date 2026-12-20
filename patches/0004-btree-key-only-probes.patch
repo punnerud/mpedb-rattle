@@ -1,0 +1,279 @@
+From 3edbc0a4d891dfe55f1230e31af0bc58b4bae1fb Mon Sep 17 00:00:00 2001
+From: Morten Punnerud-Engelstad <morten@punnerud.net>
+Date: Sun, 20 Dec 2026 12:00:00 +0100
+Subject: [PATCH 4/5] Probe keys only in the page search, and decode the match
+ whole.
+
+Every probe of the binary search decoded the probed cell's value part
+through leaf_cell or branch_cell, though only the matched cell is used.
+key_at now checks what the key needs, the cell offset, the length prefix
+and the key inside the page, with the same errors, and search decodes the
+matched cell whole before it returns, so every caller sees the match as
+validated as before. Descents take their child from branch_child and
+values are read through leaf_cell, both unchanged.
+
+What a search no longer reports is damage in the value part of a cell it
+passed over. It only ever saw that by the luck of the cell being on that
+key's probe path; the cells off the path were never checked by a search.
+
+Two new btree tests: every offset of a real branch and leaf page flipped
+three ways, against the old decode-every-probe search, for no panic, no
+new refusal, the same answers, matches decoded whole, and clean keys on
+the path wherever only the old search refused; and damage to the matched
+cell or to the first probe refused by get, value_loc, insert-only, upsert
+and delete.
+
+mpedb-bench, M3 Pro E cores, median of 15 rounds paired against the
+unpatched build: point-select +6.7 % (13 of 15).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/mpedb-core/src/btree.rs       |  46 +++++++-
+ crates/mpedb-core/src/btree/tests.rs | 170 +++++++++++++++++++++++++++
+ 2 files changed, 213 insertions(+), 3 deletions(-)
+
+diff --git a/crates/mpedb-core/src/btree.rs b/crates/mpedb-core/src/btree.rs
+index 6943166..d5456b2 100644
+--- a/crates/mpedb-core/src/btree.rs
++++ b/crates/mpedb-core/src/btree.rs
+@@ -421,16 +421,56 @@ pub fn used_span(p: &[u8]) -> (usize, usize) {
+ 
+ // ---------- key search ----------
+ 
++/// The key of cell `i`, for a search probe — and only the key.
++///
++/// A probe needs the key's bytes and nothing past them, so this checks what
++/// those bytes need — the cell offset (`cell_bytes`), the length prefix, the
++/// key inside the page — with the same errors `leaf_cell`/`branch_cell`
++/// give, and leaves the value part (vkind, inline length, overflow, extent
++/// and external refs; a branch's child pointer) undecoded. Decoding it for
++/// every probe was most of a page search's validation cost: 63-67 ns per
++/// leaf against 47-48 key-only on an M3 Pro.
++///
++/// Nothing that is USED goes unchecked: [`search`] decodes the cell it
++/// returns whole, a descent's child comes from `branch_child`, which
++/// decodes its cell, and every reader of a value goes through `leaf_cell`.
++/// What a probe no longer reports is damage in the value part of a cell the
++/// search passed over — which it only ever saw by the luck of being on that
++/// key's probe path; the cells off the path were never checked by a search.
+ fn key_at(p: &[u8], i: usize) -> Result<&[u8]> {
+-    if kind(p) == KIND_LEAF {
+-        Ok(leaf_cell(p, i)?.0)
++    let c = cell_bytes(p, i)?;
++    let (k0, short) = if kind(p) == KIND_LEAF {
++        (3, "truncated leaf cell")
+     } else {
+-        Ok(branch_cell(p, i)?.0)
++        (2, "truncated branch cell")
++    };
++    if c.len() < k0 {
++        return Err(corrupt(short));
+     }
++    let klen = u16::from_le_bytes([c[0], c[1]]) as usize;
++    c.get(k0..k0 + klen).ok_or_else(|| corrupt("truncated key"))
+ }
+ 
+ /// Binary search. Ok(i) = exact match at slot i; Err(i) = first slot > key.
++///
++/// The probes read keys only (`key_at`); a match is then decoded whole, so
++/// the cell an `Ok` names is exactly as validated as it always was, and
++/// before any caller acts on it (insert-only reports it, delete COWs its
++/// page on the strength of it).
+ fn search(p: &[u8], key: &[u8]) -> Result<std::result::Result<usize, usize>> {
++    let found = probe(p, key)?;
++    if let Ok(i) = found {
++        if kind(p) == KIND_LEAF {
++            leaf_cell(p, i)?;
++        } else {
++            branch_cell(p, i)?;
++        }
++    }
++    Ok(found)
++}
++
++/// [`search`]'s loop over the slot array, on keys alone.
++fn probe(p: &[u8], key: &[u8]) -> Result<std::result::Result<usize, usize>> {
+     let (mut lo, mut hi) = (0usize, nkeys(p));
+     while lo < hi {
+         let mid = (lo + hi) / 2;
+diff --git a/crates/mpedb-core/src/btree/tests.rs b/crates/mpedb-core/src/btree/tests.rs
+index 63e9047..1b386bd 100644
+--- a/crates/mpedb-core/src/btree/tests.rs
++++ b/crates/mpedb-core/src/btree/tests.rs
+@@ -678,3 +678,173 @@ fn cow_discipline_upheld_across_commits() {
+         assert_eq!(get(&store, root, &key_of(i)).unwrap().unwrap(), b"w");
+     }
+ }
++
++/// The search as it was before key-only probes: every probed cell decoded
++/// whole. The reference the damaged-page tests below hold `search` to.
++fn search_decoding_every_probe(
++    p: &[u8],
++    key: &[u8],
++) -> Result<std::result::Result<usize, usize>> {
++    let (mut lo, mut hi) = (0usize, nkeys(p));
++    while lo < hi {
++        let mid = (lo + hi) / 2;
++        let k = if kind(p) == KIND_LEAF { leaf_cell(p, mid)?.0 } else { branch_cell(p, mid)?.0 };
++        match k.cmp(key) {
++            Ordering::Less => lo = mid + 1,
++            Ordering::Greater => hi = mid,
++            Ordering::Equal => return Ok(Ok(mid)),
++        }
++    }
++    Ok(Err(lo))
++}
++
++/// A tree of `n` keys whose values mix every inline size with overflow
++/// chains, left dirty (no commit) so a test can scribble on its pages.
++fn tree_for_damage(n: u64) -> (TestStore, u64) {
++    let mut store = TestStore::new();
++    let mut root = 0;
++    let mut rng = Rng(0x5eed);
++    for i in 0..n {
++        let v = val_of(&mut rng);
++        root = insert(&mut store, root, &key_of(i), &mut Payload::Flat(&v), InsertMode::Upsert)
++            .unwrap()
++            .new_root;
++    }
++    (store, root)
++}
++
++/// Key-only probes against hostile bytes, at every offset of a real branch
++/// page and a real leaf, three flips each, every key of the page plus the
++/// gaps between them: `search` must never panic, never refuse what the
++/// decode-every-probe search accepted, agree with it whenever that one
++/// answered, and decode whole every cell it reports as a match. The only
++/// inputs it may accept that the reference refused are damage to the value
++/// part of a cell the search passed over — checked here by showing that the
++/// reference's refusal came from a value-part check on a different cell.
++#[test]
++fn key_only_probes_refuse_every_damaged_byte_they_use() {
++    let (store, root) = tree_for_damage(600);
++    let branch = store.page(root).unwrap().to_vec();
++    assert_eq!(kind(&branch), KIND_BRANCH, "600 keys must make a two-level tree");
++    let leaf = store.page(branch_child(&branch, 1).unwrap()).unwrap().to_vec();
++    assert_eq!(kind(&leaf), KIND_LEAF);
++    let mut relaxed = 0usize;
++    for page in [&branch, &leaf] {
++        let mut keys: Vec<Vec<u8>> = (0..nkeys(page)).map(|i| key_at(page, i).unwrap().to_vec()).collect();
++        let gaps: Vec<Vec<u8>> = keys.iter().map(|k| [&k[..], b"~"].concat()).collect();
++        keys.extend(gaps);
++        keys.push(Vec::new());
++        for off in 0..PAGE_SIZE {
++            for flip in [0x01u8, 0x80, 0xff] {
++                let mut bad = page.clone();
++                bad[off] ^= flip;
++                if check_node(&bad).is_err() {
++                    continue; // every caller checks the header first
++                }
++                for k in &keys {
++                    let got = search(&bad, k);
++                    let want = search_decoding_every_probe(&bad, k);
++                    match (&want, &got) {
++                        (Ok(w), Ok(g)) => assert_eq!(w, g, "off {off} flip {flip:#x}"),
++                        (Err(_), Err(_)) => {}
++                        (Ok(_), Err(e)) => panic!("off {off} flip {flip:#x}: refused {e} where the reference answered"),
++                        (Err(_), Ok(g)) => {
++                            // The reference failed on a probe; ours read that
++                            // probe's key fine, so the damage is past the key.
++                            relaxed += 1;
++                            if let Ok(i) = g {
++                                if kind(&bad) == KIND_LEAF {
++                                    leaf_cell(&bad, *i).expect("a match is decoded whole");
++                                } else {
++                                    branch_cell(&bad, *i).expect("a match is decoded whole");
++                                }
++                            }
++                            let path_keys_ok = {
++                                let (mut lo, mut hi) = (0usize, nkeys(&bad));
++                                let mut ok = true;
++                                while lo < hi {
++                                    let mid = (lo + hi) / 2;
++                                    let Ok(pk) = key_at(&bad, mid) else { ok = false; break };
++                                    match pk.cmp(k.as_slice()) {
++                                        Ordering::Less => lo = mid + 1,
++                                        Ordering::Greater => hi = mid,
++                                        Ordering::Equal => break,
++                                    }
++                                }
++                                ok
++                            };
++                            assert!(path_keys_ok, "off {off}: accepted a page whose probed key is damaged");
++                        }
++                    }
++                }
++            }
++        }
++    }
++    // The relaxation is real (value-part damage on the probe path exists in
++    // this sweep) and bounded: if it were zero this test would prove nothing
++    // about the change, and the asserts above are what bound it.
++    assert!(relaxed > 0, "no value-part damage on a probe path was exercised");
++}
++
++/// Damage that a lookup USES is refused by every entry point, exactly as
++/// before key-only probes: the matched cell's value part (get, value_loc,
++/// delete, insert-only, upsert), a probed key's length and a probed slot.
++#[test]
++fn damaged_bytes_a_lookup_uses_are_still_refused() {
++    let target = 17u64;
++    let fresh = || {
++        let (store, root) = tree_for_damage(40);
++        assert_eq!(kind(store.page(root).unwrap()), KIND_LEAF, "one leaf");
++        (store, root)
++    };
++    let slot_of = |p: &[u8], k: &[u8]| search(p, k).unwrap().unwrap();
++    let all_refuse = |store: &mut TestStore, root: u64, k: &[u8], what: &str| {
++        assert!(matches!(get(store, root, k), Err(Error::Corrupt(_))), "get: {what}");
++        assert!(matches!(value_loc(store, root, k), Err(Error::Corrupt(_))), "value_loc: {what}");
++        let only = insert(store, root, k, &mut Payload::Flat(b"x"), InsertMode::InsertOnly);
++        assert!(matches!(only, Err(Error::Corrupt(_))), "insert-only: {what}");
++        let up = insert(store, root, k, &mut Payload::Flat(b"x"), InsertMode::Upsert);
++        assert!(matches!(up, Err(Error::Corrupt(_))), "upsert: {what}");
++        assert!(matches!(delete(store, root, k), Err(Error::Corrupt(_))), "delete: {what}");
++    };
++    let k = key_of(target);
++
++    // 1. the matched cell's vkind: 9 is no kind at all, 3 is reserved
++    for vkind in [9u8, 3] {
++        let (mut store, root) = fresh();
++        let i = slot_of(store.page(root).unwrap(), &k);
++        let off = slot(store.page(root).unwrap(), i);
++        store.page_mut(root).unwrap()[off + 2] = vkind;
++        all_refuse(&mut store, root, &k, &format!("vkind {vkind}"));
++    }
++    // 2. the matched cell's inline length, pointed past the page
++    {
++        let (mut store, root) = fresh();
++        let p = store.page(root).unwrap();
++        let k = (0..40)
++            .map(key_of)
++            .find(|k| matches!(leaf_cell(p, slot_of(p, k)).unwrap().1, LeafVal::Inline(_)))
++            .expect("some value is inline");
++        let off = slot(p, slot_of(p, &k));
++        let klen = u16::from_le_bytes([p[off], p[off + 1]]) as usize;
++        store.page_mut(root).unwrap()[off + 3 + klen..off + 5 + klen]
++            .copy_from_slice(&u16::MAX.to_le_bytes());
++        all_refuse(&mut store, root, &k, "inline length");
++    }
++    // 3. the first probe's key length and slot: every search crosses them
++    for what in ["key length", "slot"] {
++        let (mut store, root) = fresh();
++        let n = nkeys(store.page(root).unwrap());
++        let mid = n / 2;
++        let off = slot(store.page(root).unwrap(), mid);
++        let p = store.page_mut(root).unwrap();
++        if what == "key length" {
++            p[off..off + 2].copy_from_slice(&u16::MAX.to_le_bytes());
++        } else {
++            p[HDR + mid * 2..HDR + mid * 2 + 2].copy_from_slice(&(PAGE_SIZE as u16).to_le_bytes());
++        }
++        for key in [key_of(0), key_of(target), key_of(39), key_of(1000)] {
++            all_refuse(&mut store, root, &key, what);
++        }
++    }
++}
+-- 
+2.54.0 (Apple Git-157)
+

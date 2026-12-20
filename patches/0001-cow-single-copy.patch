@@ -1,0 +1,185 @@
+From 47506bd4eab7c06ee008367d74866573bfa8c8c9 Mon Sep 17 00:00:00 2001
+From: Morten Punnerud-Engelstad <morten@punnerud.net>
+Date: Sun, 20 Dec 2026 12:00:00 +0100
+Subject: [PATCH 1/5] Copy a page once on copy-on-write, without zero-filling
+ it first.
+
+cow allocated the new page with alloc, which fills all 4 KiB with zeros,
+then copied the source into a stack buffer and the buffer into the new
+page: a memset and two copies for a page whose every byte the copy then
+defines. The stack buffer was there because page and page_mut both borrow
+the store.
+
+PageStore gets alloc_copy, whose default is that code unchanged, so the
+TestStore and every other store behave as before. WriteTxn overrides it
+with alloc_raw and one copy from the mapping into the mapping. The two ids
+differ, because a committed page is never in the pool alloc_id draws from;
+that is checked anyway, since equal ids would alias the two slices. With a
+full savepoint open it takes the default, so the savepoint journal keeps
+the zero pre-image it had. Autocommit statements open no full savepoint.
+
+A new engine test churns a table until the pool hands out pages with
+stale bytes, and checks that alloc_copy got such a page and returns an
+exact copy on both paths with the source untouched.
+
+mpedb-bench, M3 Pro E cores, median of 15 rounds paired against the
+unpatched build: point-insert +13.0 % (faster in 15 of 15 rounds),
+point-update +15.9 % (13 of 15).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/mpedb-core/src/engine/freelist.rs | 29 +++++++++++++
+ crates/mpedb-core/src/engine/tests.rs    | 52 ++++++++++++++++++++++++
+ crates/mpedb-core/src/pagestore.rs       | 26 ++++++++++--
+ 3 files changed, 104 insertions(+), 3 deletions(-)
+
+diff --git a/crates/mpedb-core/src/engine/freelist.rs b/crates/mpedb-core/src/engine/freelist.rs
+index 2198e9c..4009deb 100644
+--- a/crates/mpedb-core/src/engine/freelist.rs
++++ b/crates/mpedb-core/src/engine/freelist.rs
+@@ -127,6 +127,35 @@ impl PageStore for WriteTxn<'_> {
+         Ok(id)
+     }
+ 
++    fn alloc_copy(&mut self, src: u64) -> Result<u64> {
++        // The COW copy of every write — 22-33 % of a point write's profile on
++        // an M3 Pro went to the default's memset plus two copies. Here both
++        // pages are in the one mapping, so it is ONE copy and no fill: the copy
++        // defines every byte, which is `alloc_raw`'s contract.
++        //
++        // With a FULL savepoint open, keep the default exactly. `page_mut`
++        // journals the new page's pre-image on its first mutation, and that
++        // image is the zero page today; it is not observable (a rollback
++        // returns the page to the pool, and the next `alloc` zeroes it), but
++        // byte-identical journals are easier to keep than to argue about, and
++        // a statement savepoint is not the autocommit hot path.
++        if !self.sp_layers.is_empty() {
++            return crate::pagestore::alloc_copy_buffered(self, src);
++        }
++        let id = self.alloc_raw()?;
++        // A committed page is never in the pool `alloc_id` draws from, so the
++        // two differ; checked anyway, because equal ids would make the two
++        // slices below alias.
++        if id == src {
++            return Err(Error::Internal(format!("alloc_copy: page {src} allocated over itself")));
++        }
++        let from = self.eng.shm.page(src)?;
++        // `page_mut`'s other duty is the savepoint journal, empty here.
++        let to = self.eng.shm.page_mut_unchecked(id)?;
++        to.copy_from_slice(from);
++        Ok(id)
++    }
++
+     fn free(&mut self, id: u64) -> Result<()> {
+         // #N2 fase 4 — the adversarial review's find (all five lenses
+         // converged on it): a this-txn dirty page freed here can be RECYCLED
+diff --git a/crates/mpedb-core/src/engine/tests.rs b/crates/mpedb-core/src/engine/tests.rs
+index 4ca5d03..c583f78 100644
+--- a/crates/mpedb-core/src/engine/tests.rs
++++ b/crates/mpedb-core/src/engine/tests.rs
+@@ -1862,3 +1862,55 @@ primary_key = ["id"]
+     let _ = std::fs::remove_dir_all(&dir);
+     let _ = std::fs::remove_file(&path);
+ }
++
++/// `alloc_copy` is the copy half of every COW. Its one-copy path skips the
++/// zero fill, so the page it hands out may hold a previous tenant's bytes
++/// until the copy lands — this pins that the copy defines ALL of them, on
++/// that path and on the savepoint path, and that the source is untouched.
++#[test]
++fn alloc_copy_is_an_exact_copy_on_both_paths() {
++    let cfg = test_config("alloc-copy", 8);
++    let eng = open(&cfg);
++    let mut w = eng.begin_write().unwrap();
++    for i in 0..300 {
++        w.insert_row(0, &user(i, &format!("u{i}@x.no"), Some(i))).unwrap();
++    }
++    w.commit().unwrap();
++    // Churn, so the pool the next allocations draw from holds freed pages
++    // with stale, non-zero contents rather than fresh zeroed high-water.
++    for round in 0..4 {
++        let mut w = eng.begin_write().unwrap();
++        for i in 0..300 {
++            let email = format!("r{round}-{i}@x.no");
++            assert!(w.update_by_pk(0, &user(i, &email, Some(round))).unwrap());
++        }
++        w.commit().unwrap();
++    }
++    let mut w = eng.begin_write().unwrap();
++    let src = w.catalog_root;
++    assert!(src != 0 && !w.is_dirty(src));
++    let before = w.page(src).unwrap().to_vec();
++    let mut stale = 0;
++    for _ in 0..8 {
++        // Look at the page the pool hands out next, give it back, and let
++        // `alloc_copy` take it (the pool pops its largest id, and the free
++        // puts this one back on top).
++        let probe = w.alloc_raw().unwrap();
++        let held_bytes = w.page(probe).unwrap().iter().any(|&b| b != 0);
++        w.free(probe).unwrap();
++        let id = w.alloc_copy(src).unwrap();
++        assert_ne!(id, src);
++        assert!(w.is_dirty(id));
++        assert_eq!(w.page(id).unwrap(), &before[..], "one-copy path");
++        stale += usize::from(id == probe && held_bytes);
++    }
++    assert!(stale > 0, "no stale page reached alloc_copy; the test proves nothing");
++    let sp = w.savepoint_full().unwrap();
++    let id = w.alloc_copy(src).unwrap();
++    assert_eq!(w.page(id).unwrap(), &before[..], "savepoint path");
++    w.rollback_to_full(&sp).unwrap();
++    w.release_savepoint_full(&sp).unwrap();
++    assert_eq!(w.page(src).unwrap(), &before[..], "the source page is never written");
++    drop(w);
++    eng.verify_page_accounting().unwrap();
++}
+diff --git a/crates/mpedb-core/src/pagestore.rs b/crates/mpedb-core/src/pagestore.rs
+index 6b564e6..d839f8b 100644
+--- a/crates/mpedb-core/src/pagestore.rs
++++ b/crates/mpedb-core/src/pagestore.rs
+@@ -41,6 +41,19 @@ pub trait PageStore {
+     fn alloc_raw(&mut self) -> Result<u64> {
+         self.alloc()
+     }
++
++    /// Allocate a dirty page holding a byte-for-byte copy of page `src` — the
++    /// copy half of [`cow`].
++    ///
++    /// The default is the portable shape: [`alloc`](Self::alloc) (a 4 KiB
++    /// `fill(0)`), then the source through a stack buffer, then into the new
++    /// page — a memset and two 4 KiB copies, because `page` and `page_mut`
++    /// both borrow the store. A store that can see both pages at once
++    /// overrides it with one copy and no fill: every byte of the new page is
++    /// written by the copy, so the zeroing was always overwritten.
++    fn alloc_copy(&mut self, src: u64) -> Result<u64> {
++        alloc_copy_buffered(self, src)
++    }
+     fn free(&mut self, id: u64) -> Result<()>;
+     fn is_dirty(&self, id: u64) -> bool;
+ 
+@@ -118,12 +131,19 @@ pub fn cow<S: PageStore + ?Sized>(store: &mut S, id: u64) -> Result<u64> {
+     if store.adopt_inplace(id)? {
+         return Ok(id);
+     }
++    let new_id = store.alloc_copy(id)?;
++    store.free(id)?;
++    Ok(new_id)
++}
++
++/// [`PageStore::alloc_copy`]'s default, named so that an override can still
++/// take it for the cases it does not speed up.
++pub fn alloc_copy_buffered<S: PageStore + ?Sized>(store: &mut S, src: u64) -> Result<u64> {
+     let new_id = store.alloc()?;
+-    let src: [u8; PAGE_SIZE] = store.page(id)?.try_into().map_err(|_| {
++    let bytes: [u8; PAGE_SIZE] = store.page(src)?.try_into().map_err(|_| {
+         Error::Internal("page store returned wrong page size".into())
+     })?;
+-    store.page_mut(new_id)?.copy_from_slice(&src);
+-    store.free(id)?;
++    store.page_mut(new_id)?.copy_from_slice(&bytes);
+     Ok(new_id)
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

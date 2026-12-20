@@ -1,0 +1,118 @@
+From 8e75e51c190e87abbac008ccb602ad3e604ca9ac Mon Sep 17 00:00:00 2001
+From: Morten Punnerud-Engelstad <morten@punnerud.net>
+Date: Sun, 20 Dec 2026 12:00:00 +0100
+Subject: [PATCH 2/5] Compare nine-byte keys inline in the page search.
+
+keycode makes nine bytes of an INT, TIMESTAMP, DATE, TIME or FLOAT key: a
+tag byte and a big-endian u64. That is the key of almost every row tree,
+and the binary search compared it with <[u8]>::cmp, a call into memcmp.
+key_cmp compares two nine-byte keys as (u8, u64 big-endian), which is the
+same order, and every other length as before.
+
+A new btree test holds key_cmp to <[u8]>::cmp on every pair of about 2 500
+keys: the extremes at each byte position at lengths 8, 9 and 10, real
+keycode INT keys, and random nine-byte keys.
+
+mpedb-bench, M3 Pro E cores, median of 15 rounds paired against the
+unpatched build: point-select +2.4 % (11 of 15), inside the
+noise of these runs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/mpedb-core/src/btree.rs       | 23 ++++++++++++++++-
+ crates/mpedb-core/src/btree/tests.rs | 38 ++++++++++++++++++++++++++++
+ 2 files changed, 60 insertions(+), 1 deletion(-)
+
+diff --git a/crates/mpedb-core/src/btree.rs b/crates/mpedb-core/src/btree.rs
+index 6943166..36d7c66 100644
+--- a/crates/mpedb-core/src/btree.rs
++++ b/crates/mpedb-core/src/btree.rs
+@@ -434,7 +434,7 @@ fn search(p: &[u8], key: &[u8]) -> Result<std::result::Result<usize, usize>> {
+     let (mut lo, mut hi) = (0usize, nkeys(p));
+     while lo < hi {
+         let mid = (lo + hi) / 2;
+-        match key_at(p, mid)?.cmp(key) {
++        match key_cmp(key_at(p, mid)?, key) {
+             Ordering::Less => lo = mid + 1,
+             Ordering::Greater => hi = mid,
+             Ordering::Equal => return Ok(Ok(mid)),
+@@ -451,6 +451,27 @@ fn descent_index(p: &[u8], key: &[u8]) -> Result<usize> {
+     })
+ }
+ 
++/// `a.cmp(b)` — memcmp order — with the 9-byte key compared inline.
++///
++/// Nine bytes is what `keycode` makes of an INT primary key (a tag byte, then
++/// the sign-flipped big-endian u64), so it is the key of almost every row
++/// tree. `<[u8]>::cmp` is a call into libc's `memcmp` for a compare that two
++/// loads finish: on an M3 Pro, 2.9-4.5 ns as a `memcmp` call against
++/// 1.1-1.4 ns inline, with `_platform_memcmp` at 6.6 % of a point-select's
++/// profile — a point-select runs about 18 of them, three pages deep.
++///
++/// Same order by construction: the first byte decides, else the next eight,
++/// and on equal-length keys big-endian integer order IS lexicographic byte
++/// order. Every other length takes the slice compare unchanged.
++#[inline]
++fn key_cmp(a: &[u8], b: &[u8]) -> Ordering {
++    if let (Ok(a), Ok(b)) = (<&[u8; 9]>::try_from(a), <&[u8; 9]>::try_from(b)) {
++        let tail = |k: &[u8; 9]| u64::from_be_bytes([k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8]]);
++        return (a[0], tail(a)).cmp(&(b[0], tail(b)));
++    }
++    a.cmp(b)
++}
++
+ // ---------- overflow chains ----------
+ 
+ /// #40: a nanosecond clock, but only when the `leakstat` feature is on — a
+diff --git a/crates/mpedb-core/src/btree/tests.rs b/crates/mpedb-core/src/btree/tests.rs
+index 63e9047..6652ba0 100644
+--- a/crates/mpedb-core/src/btree/tests.rs
++++ b/crates/mpedb-core/src/btree/tests.rs
+@@ -647,6 +647,44 @@ fn oversized_keys_rejected() {
+     assert!(insert(&mut store, 0, &k, &mut Payload::Flat(b""), InsertMode::Upsert).is_err());
+ }
+ 
++/// `key_cmp`'s inline 9-byte path must order exactly as `<[u8]>::cmp`:
++/// every pair from a set built to hit each byte position's extremes, plus
++/// random pairs, plus every mixed-length pair where only one side is nine.
++#[test]
++fn key_cmp_is_memcmp_order() {
++    let mut keys: Vec<Vec<u8>> = vec![Vec::new(), vec![0], vec![0xff]];
++    for pos in 0..9 {
++        for b in [0x00u8, 0x01, 0x7f, 0x80, 0xfe, 0xff] {
++            for fill in [0x00u8, 0x80, 0xff] {
++                let mut k = vec![fill; 9];
++                k[pos] = b;
++                keys.push(k.clone());
++                keys.push(k[..8].to_vec());
++                k.push(b);
++                keys.push(k);
++            }
++        }
++    }
++    for v in [i64::MIN, -1, 0, 1, 255, 256, i64::MAX] {
++        let mut k = Vec::new();
++        mpedb_types::keycode::encode_value(&mut k, &mpedb_types::Value::Int(v));
++        assert_eq!(k.len(), 9, "an INT key is the nine-byte case");
++        keys.push(k);
++    }
++    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
++    for _ in 0..2000 {
++        let r = rng.next().to_be_bytes();
++        // the same tag byte half the time, so the u64 half decides
++        let tag = if rng.next().is_multiple_of(2) { 0x01 } else { r[0] };
++        keys.push([&[tag][..], &r[..]].concat());
++    }
++    for a in &keys {
++        for b in &keys {
++            assert_eq!(key_cmp(a, b), a.as_slice().cmp(b.as_slice()), "{a:02x?} vs {b:02x?}");
++        }
++    }
++}
++
+ #[test]
+ fn cow_discipline_upheld_across_commits() {
+     // after commit, any further mutation must not touch committed pages
+-- 
+2.54.0 (Apple Git-157)
+

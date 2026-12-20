@@ -1,0 +1,12 @@
+Read SP_TRACE once per process.
+
+tree_root, set_tree_root and the savepoint paths called
+std::env::var_os("SP_TRACE") every time, several times per point write,
+and getenv scans the environment under a lock: __findenv_locked was 3.3 %
+of a point-insert and 3.7 % of a point-update in a sampled profile on an
+M3 Pro. It is now a LazyLock, as msync_per_run and wal_ckpt_threshold
+already are. Setting it in the middle of a run no longer takes effect.
+
+mpedb-bench, M3 Pro E cores, median of 15 rounds paired against the
+unpatched build: point-insert +4.9 % (12 of 15),
+point-update +5.0 % (9 of 15).

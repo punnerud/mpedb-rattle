@@ -1,0 +1,23 @@
+Copy a page once on copy-on-write, without zero-filling it first.
+
+cow allocated the new page with alloc, which fills all 4 KiB with zeros,
+then copied the source into a stack buffer and the buffer into the new
+page: a memset and two copies for a page whose every byte the copy then
+defines. The stack buffer was there because page and page_mut both borrow
+the store.
+
+PageStore gets alloc_copy, whose default is that code unchanged, so the
+TestStore and every other store behave as before. WriteTxn overrides it
+with alloc_raw and one copy from the mapping into the mapping. The two ids
+differ, because a committed page is never in the pool alloc_id draws from;
+that is checked anyway, since equal ids would alias the two slices. With a
+full savepoint open it takes the default, so the savepoint journal keeps
+the zero pre-image it had. Autocommit statements open no full savepoint.
+
+A new engine test churns a table until the pool hands out pages with
+stale bytes, and checks that alloc_copy got such a page and returns an
+exact copy on both paths with the source untouched.
+
+mpedb-bench, M3 Pro E cores, median of 15 rounds paired against the
+unpatched build: point-insert +13.0 % (faster in 15 of 15 rounds),
+point-update +15.9 % (13 of 15).

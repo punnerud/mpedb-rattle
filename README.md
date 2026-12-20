@@ -15,9 +15,21 @@ Planning. Nothing is ported yet. The read-only study that this plan comes from i
 [docs/BENCH0.md](docs/BENCH0.md) measures what Rattle kernels would do to mpedb's numbers against SQLite:
 with today's baseline backend and call path every hot-path kernel is a net loss, and WAL decode is the
 only kernel that is free (it is cold). An optimizing backend and a leaf-call ABI come first.
+[docs/RFIX1.md](docs/RFIX1.md) turns BENCH0's plain-Rust speedups into five patches to mpedb
+([`patches/`](patches)), which come before any Rattle work.
 
 ## Plan
 
+0. **The Rust fixes first** ([docs/RFIX1.md](docs/RFIX1.md), [`patches/`](patches)). BENCH0 found
+   that plain-Rust changes to mpedb buy more against SQLite than any Rattle kernel can today, so
+   they come before any port: single-copy copy-on-write, an inline compare for the 9-byte key,
+   fewer meta-slot checksums per read, key-only probes in the page search, and `getenv` off the
+   write path. They are five patches against `MPEDB_COMMIT`, kept here and not sent upstream.
+   Together they take mpedb from 2.09x to 2.65x SQLite on point-insert, 6.16x to 7.10x on
+   point-select, 2.00x to 2.48x on point-update and 1.90x to 2.13x on bulk-write (E cores, 15
+   alternating rounds).
+   The Rattle steps below start from mpedb with these patches, since every kernel will be
+   measured against it.
 1. **Setup.** Pin mpedb (`MPEDB_COMMIT`, `tools/fetch-mpedb.sh`), get the native `rattle` from the fork's
    release, and build one empty kernel through `rattle-build` into a patched mpedb.
 2. **First kernel** — one of:
@@ -42,7 +54,10 @@ express yet, and the binding crates.
 | `tools/inventory.py` | the study's counting script: `python3 -I tools/inventory.py upstream > docs/inventory.json` |
 | `docs/STUDY.md` | the study |
 | `docs/BENCH0.md`, `bench0/` | the measurements before porting, and their code and scripts |
+| `patches/` | RFIX1: five plain-Rust speedups as patches to mpedb (`series`, `apply.sh`), under mpedb's licence |
+| `docs/RFIX1.md`, `rfix1/` | RFIX1's tests and measurements against SQLite, and the scripts that made the patches and ran them |
 
 ## Licensing
 
-Not decided yet. mpedb is `LicenseRef-mpedb-1.0` and Rattle is Apache-2.0; this repo keeps them apart.
+Not decided yet. mpedb is `LicenseRef-mpedb-1.0` and Rattle is Apache-2.0; this repo keeps them apart. The
+files in `patches/` are changes to mpedb and are under mpedb's licence.

@@ -1,5 +1,6 @@
-# WLOCK2's final comparison (docs/WLOCK2.md §9) on a GitHub-hosted macOS runner: flock, 0006, 0007 and
-# SQLite at 1, 2, 4, 8 and 16 writer processes, rounds paired. Started by hand only.
+# WLOCK2's final comparison (docs/WLOCK2.md §9) on GitHub-hosted macOS runners: flock, 0006, 0007 and
+# SQLite at 1, 2, 4, 8 and 16 writer processes, rounds paired, on 4 machines at once; a last job puts them
+# together (combine.py). Started by hand only.
 # A hosted runner is a shared virtual machine with 3 cores, so its absolute numbers are not this
 # project's Mac numbers; the ratios between arms within one run are what it is for.
 name: wlock2-bench
@@ -16,6 +17,10 @@ permissions:
   contents: read
 jobs:
   bench:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4]
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 240
     env:
@@ -60,8 +65,30 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: wlock2-bench
+          name: wlock2-bench-${{ matrix.machine }}
           path: |
             scratch/runs/
             scratch/wlock2/logs/
+          retention-days: 90
+  combine:
+    needs: bench
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wlock2-bench-*
+          path: artifacts
+      - name: Put the machines together
+        run: |
+          dirs=$(ls -d artifacts/wlock2-bench-*/runs/wlock2-day 2>/dev/null | sort)
+          [ -n "$dirs" ] || { echo "no machine finished"; exit 1; }
+          python3 -I wlock2/bench/combine.py combined $dirs | tee combined/machines.md
+          python3 -I wlock2/bench/summarize.py combined > combined/summary.md
+          { cat combined/machines.md; echo; cat combined/summary.md; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wlock2-bench-combined
+          path: combined/
           retention-days: 90

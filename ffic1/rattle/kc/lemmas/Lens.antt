@@ -1,0 +1,66 @@
+-- FFIC1: the key-bytes lens. What crosses the byte channel of the boundary is a key, and a key does
+-- not carry its column type: NULL is one byte in every column, and INT, TIMESTAMP, DATE and TIME
+-- share one encoding. So the rRETL pair is
+--     S1 = a part with its column type (`Typed`),   S2 = the key bytes,   R = the column type,
+--     forward = specs.enc,   rex = the column type,   inverse = specs.dec at that type.
+-- These are the lens laws for it, over the same definitions that the contracts use.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+from Rattle.kc.specs use Decoded, dec, enc, fits, flip, valid
+
+pub record Typed : Type 0 where
+  pub ty : ℕ
+  pub kind : ℕ
+  pub word : ℕ
+
+abbrev pub fwd : Typed → List ℕ
+fwd x = enc x.kind x.word
+
+abbrev pub rex : Typed → ℕ
+rex x = x.ty
+
+abbrev pub inv : List ℕ → ℕ → Typed
+inv y r = record { ty = r; kind = (dec r y).kind; word = (dec r y).word }
+
+-- every item is a byte, as every item of a Rattle `[u8]` is
+abbrev pub bytes : List ℕ → Bool
+bytes [] = true
+bytes (b ∷ rest) = ltb b 256 && bytes rest
+
+-- the image of forward at r: bytes that are exactly one encoding for the column type r
+abbrev pub image : List ℕ → ℕ → Bool
+image y r = leb 1 r && leb r 5 && bytes y && not (eqb (dec r y).len 0) && eqb (dec r y).len (length y)
+
+-- Nothing is lost: the bytes and the column type give the part back.
+pub roundtrip : (x : Typed) → fits x.ty x.kind x.word ≡ true → inv (fwd x) (rex x) ≡ x
+roundtrip x h = grind
+
+-- A key needs no separator: the decoder reads exactly one encoding off the front of any key, which
+-- is why composite keys are plain concatenation (keycode.rs:1-10).
+pub self-delimiting : (x : Typed) → fits x.ty x.kind x.word ≡ true → (rest : List ℕ)
+    → (dec x.ty (fwd x ++ rest)).len ≡ length (fwd x)
+self-delimiting x h rest = grind
+
+-- Edits survive the way back: bytes in the image, read and written again, are the same bytes.
+pub putback : (y : List ℕ) (r : ℕ) → image y r ≡ true → (fwd (inv y r) ≡ y) × (rex (inv y r) ≡ r)
+putback [] r h = grind
+putback (b0 ∷ []) r h = grind
+putback (b0 ∷ b1 ∷ []) r h = grind
+putback (b0 ∷ b1 ∷ b2 ∷ []) r h = grind
+putback (b0 ∷ b1 ∷ b2 ∷ b3 ∷ []) r h = grind
+putback (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ []) r h = grind
+putback (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ []) r h = grind
+putback (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ []) r h = grind
+putback (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ []) r h = grind
+putback (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ b8 ∷ []) r h = grind
+putback (b0 ∷ b1 ∷ b2 ∷ b3 ∷ b4 ∷ b5 ∷ b6 ∷ b7 ∷ b8 ∷ b9 ∷ rest) r h = grind
+
+-- The residual is needed: forward alone loses the column type.
+pub forward-loses : (fwd (record { ty = 1; kind = 1; word = 7 }) ≡ fwd (record { ty = 2; kind = 2; word = 7 }))
+    × (fwd (record { ty = 1; kind = 0; word = 0 }) ≡ fwd (record { ty = 5; kind = 0; word = 0 }))
+forward-loses = (refl, refl)

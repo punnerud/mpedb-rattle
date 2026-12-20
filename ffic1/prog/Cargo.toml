@@ -1,0 +1,21 @@
+[package]
+name = "ffic1-prog"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "FFIC1: mpedb's Rust encoder and a proved Rattle decoder in one program, with differential tests"
+
+[workspace]
+
+[dependencies]
+mpedb-types = { path = "../../upstream/crates/mpedb-types" }
+
+[build-dependencies]
+rattle-build = { path = "/Volumes/StorSSD/rattle/rattle/tools/cargo/rattle-build" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

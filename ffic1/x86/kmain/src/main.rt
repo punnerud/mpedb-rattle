@@ -1,0 +1,19 @@
+//! FFIC1's x86_64-linux verdict: a program whose claim rests on the Rust import's contract.
+//! `kcore` is ffic1/rattle/kc with its two exports made plain functions (x86/make-kcore.sh), since a
+//! verdict with axioms refuses an `extern "C" fn`.
+//!
+//! UNTESTED: never proved, built or linked; see docs/FFIC1.md §5.3 for why the x86_64-linux
+//! verdict was not run, and what it would take (core's theorem with `--sliced`, an x86_64-linux
+//! musl image holding `mpedb_kc_encode`, `--axiom kcore::mpedb_kc_encode`).
+
+#![total]
+
+use kcore::{kc_roundtrip, KeyPart};
+
+/// Encodes -10 as an INT through mpedb's Rust encoder and decodes it in Rattle.
+fn main() -> u8
+    ensures { result ≡ 0 }
+{
+    let d = kc_roundtrip(KeyPart { kind: 1, word: 18446744073709551606 }, 1);
+    if d.len == 9 && d.part.kind == 1 && d.part.word == 18446744073709551606 { 0 } else { 1 }
+}

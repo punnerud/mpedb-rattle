@@ -1,0 +1,16 @@
+[package]
+name = "ffic1-kani"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "FFIC1: Kani proofs of the Rust side of the Rattle/Rust boundary (mpedb keycode)"
+
+[workspace]
+
+[dependencies]
+# mpedb at MPEDB_COMMIT (tools/fetch-mpedb.sh): the real encode_value and decode_value. The patch
+# series (patches/) does not touch mpedb-types.
+mpedb-types = { path = "../../upstream/crates/mpedb-types" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

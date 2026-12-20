@@ -1,0 +1,65 @@
+-- FFIC1: the vocabulary of the boundary contract, written once.
+--
+-- A key part is what crosses the boundary as `#[repr(C)] KeyPart { kind: u32, word: u64 }`:
+--   kind 0       NULL                     word 0
+--   kind 1 .. 4  INT, TIMESTAMP, DATE, TIME  word = the i64's two's complement bits (`x as u64`)
+--   kind 5       BOOL                     word 0 or 1
+-- A column type `ty` is one of 1 .. 5 (the same numbers): the type that decides how a present
+-- value decodes. It never crosses inside the key bytes; that is the lens's residual.
+--
+-- `enc` is mpedb's `encode_value` (mpedb-types/src/keycode.rs:37-77 at 70543d176049) for these
+-- values: a tag byte (0 NULL, 1 present), then for an i64 the big-endian image of
+-- `(x as u64) ^ (1 << 63)`, which is `(word + 2^63) mod 2^64`, and for a bool one byte.
+-- `dec` is mpedb's `decode_value` (keycode.rs:541-600) for these column types, returning how many
+-- bytes it read (0: corrupt or truncated) and the part.
+
+pub mod Lemmas
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, take, get_or
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+
+-- (word + 2^63) mod 2^64, for word < 2^64: the sign flip of keycode.rs:44
+abbrev pub flip : ℕ → ℕ
+flip word = (word + 2 ^ 63) % 2 ^ 64
+
+-- a valid part: what Rust may build a `Value` from
+abbrev pub valid : ℕ → ℕ → Bool
+valid kind word =
+    cond (eqb kind 0) (eqb word 0)
+    (cond (leb kind 4) (ltb word (2 ^ 64))
+    (cond (eqb kind 5) (leb word 1) false))
+
+-- the part fits the column type: NULL fits every type, a present value only its own
+abbrev pub fits : ℕ → ℕ → ℕ → Bool
+fits ty kind word = valid kind word && leb 1 ty && leb ty 5 && (eqb kind 0 || eqb kind ty)
+
+abbrev pub enc : ℕ → ℕ → List ℕ
+enc kind word =
+    cond (eqb kind 0) (0 ∷ [])
+    (cond (leb kind 4) (1 ∷ big_endian 8 (flip word))
+    (1 ∷ word ∷ []))
+
+-- what `dec` gives: how many bytes it read, and the part (0, 0 when it read none)
+pub record Decoded : Type 0 where
+  pub len : ℕ
+  pub kind : ℕ
+  pub word : ℕ
+
+abbrev pub corrupt : Decoded
+corrupt = record { len = 0; kind = 0; word = 0 }
+
+abbrev pub dec : ℕ → List ℕ → Decoded
+dec ty key =
+    cond (ltb (length key) 1) corrupt
+    (cond (eqb (get_or key 0 0) 0) (record { len = 1; kind = 0; word = 0 })
+    (cond (eqb (get_or key 0 0) 1 && leb 1 ty && leb ty 4)
+        (cond (ltb (length key) 9) corrupt
+            (record { len = 9; kind = ty; word = flip (of_big_endian (take 8 (drop 1 key))) }))
+    (cond (eqb (get_or key 0 0) 1 && eqb ty 5)
+        (cond (ltb (length key) 2) corrupt
+            (cond (leb (get_or key 1 0) 1) (record { len = 2; kind = 5; word = get_or key 1 0 }) corrupt))
+    corrupt)))

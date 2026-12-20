@@ -19,7 +19,9 @@ only kernel that is free (it is cold). An optimizing backend and a leaf-call ABI
 ([`patches/`](patches)), which come before any Rattle work. [docs/WLOCK1.md](docs/WLOCK1.md) adds a
 sixth patch: on macOS the writer lock becomes a word in the shared mapping instead of a `flock`
 per transaction. It comes with a Lean proof of mutual exclusion, a bounded model checker and a
-SIGKILL soak.
+SIGKILL soak. [docs/FFIC1.md](docs/FFIC1.md) is a study, with a working experiment, of composing
+proofs across the Rust/Rattle boundary on mpedb's key encoding: one contract in Rattle, its Rust
+obligation generated and proved with Kani, and two rRETL lenses in AnTT for the representation.
 
 ## Plan
 
@@ -44,14 +46,26 @@ SIGKILL soak.
    measured against it.
 1. **Setup.** Pin mpedb (`MPEDB_COMMIT`, `tools/fetch-mpedb.sh`), get the native `rattle` from the fork's
    release, and build one empty kernel through `rattle-build` into a patched mpedb.
+   - **FFIC1** ([docs/FFIC1.md](docs/FFIC1.md), [`ffic1/`](ffic1)) settles how a kernel's
+     boundary is proved, before any kernel goes into mpedb. Its experiment builds the fixed-width
+     part of the key encoding through `rattle-build` next to mpedb-types, in both directions:
+     - the contract is written once in Rattle;
+     - Kani proves mpedb's unmodified Rust against an obligation generated from that contract;
+     - the layout and key-bytes lenses are AnTT lemmas beside the contracts.
+
+     The join is a paper argument with a listed trusted base. On aarch64-macos there is no
+     verdict, and on no target does a verdict cover a Rattle export that Rust calls.
 2. **First kernel** — one of:
    - the WAL record codec (`mpedb-core/src/shm.rs:726-950`): encode/decode with a round-trip contract;
    - the rRETL identity and sync kernel: the identity preimage and decode, and the §13.2 sync decision
      table, which `lean/` already models and whose inputs can all be tested (1,024 of them).
 3. **Then** the B+tree page format (`btree.rs:56-420`) and the order-preserving key encoding
-   (`mpedb-types/src/keycode.rs`).
+   (`mpedb-types/src/keycode.rs`; FFIC1 has its fixed-width parts as an experiment, not wired into
+   mpedb).
 4. **Each kernel** gets differential tests against mpedb's Rust code, and CI on `macos-latest` (unproved
-   build) with proofs in a separate job (see STUDY.md §6).
+   build) with proofs in a separate job (see STUDY.md §6). Its boundary gets FFIC1's pieces: the
+   import/export contracts, the generated Kani obligations (`ffic1/gen/obligations.py`), the
+   generated layout lens (`ffic1/gen/layout.py`) and the mirror's `refl` vectors.
 
 Out of scope for now: shared memory across processes (mmap, robust mutexes, futexes), which Rattle can't
 express yet, and the binding crates. WLOCK1's lock word is plain Rust in mpedb for this reason; its
@@ -69,6 +83,7 @@ model and proof are in `wlock1/`.
 | `docs/BENCH0.md`, `bench0/` | the measurements before porting, and their code and scripts |
 | `patches/` | patches to mpedb (`series`, `apply.sh`), under mpedb's licence: RFIX1's five plain-Rust speedups (0001-0005) and WLOCK1's macOS writer lock word (0006) |
 | `docs/RFIX1.md`, `rfix1/` | RFIX1's tests and measurements against SQLite, and the scripts that made the patches and ran them |
+| `docs/FFIC1.md`, `ffic1/` | FFIC1: composing proofs across the boundary. The Rattle crate `kc` with its contracts and lenses (`ffic1/rattle/kc`), the Rust side over mpedb (`ffic1/rust`), the generators (`ffic1/gen`), the Kani proofs (`ffic1/kani`), the combined program and its differential tests (`ffic1/prog`), the fault injection (`ffic1/faults`) |
 | `docs/WLOCK1.md`, `wlock1/` | WLOCK1: the writer-lock study and design, the Lean proof (`wlock1/lean`), the model checker (`wlock1/model`), probes, test and benchmark scripts, and the 0006 commit message |
 
 ## Licensing

@@ -1,0 +1,24 @@
+macOS: queue the writers that wait for the lock word.
+
+With patch 0006 a release clears the lock word and wakes one waiter. The
+woken waiter looks at the word once. With many writers some process that is
+already awake nearly always holds it again, so the waiter goes back to
+sleep behind all the others. At 16 writers about five wakes in six were
+wasted, and an unlucky transaction needed dozens of them.
+
+Now a waiter claims one of 64 slots in the lock page and sleeps on that
+slot's own word. Once it has been awake it asks for the lock and spins for
+20 us. A release that finds askers reserves the free lock for the next one
+in cyclic order, and other blocking acquirers hold back for at most 50 us.
+A release that finds only sleepers frees the lock for anyone and wakes the
+next sleeper.
+
+The lock word changes exactly as before (0 -> me, dead owner -> me,
+me -> 0). The queue is advice: a waiter that dies or is stopped owns
+nothing. It costs the others 50 us if one of them is awake, else one
+sleep timeout (1 to 16 ms, as in 0006). The queue uses zeroed space
+in the lock page, so the file format is unchanged, and a process with only
+patch 0006 can share the file. The flock fallback is untouched.
+
+The model, the proof and the open points are in mpedb-rattle's
+docs/WLOCK2.md. The effect on latency and throughput is NOT measured yet.

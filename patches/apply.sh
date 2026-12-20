@@ -8,7 +8,8 @@
 #   patches/apply.sh --am [--dir D]       commit them instead, one commit per patch (git am)
 #
 # Refuses a checkout that is not at MPEDB_COMMIT or has local changes, so the patches always land
-# on the tree they were made against. Every patch also applies on its own to MPEDB_COMMIT.
+# on the tree they were made against. Every patch but 0007 (it needs 0006)
+# also applies on its own to MPEDB_COMMIT.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
@@ -33,8 +34,11 @@ head=$(git -C "$dir" rev-parse HEAD)
 [ -z "$(git -C "$dir" status --porcelain --untracked-files=no)" ] || { echo "apply.sh: $dir has local changes" >&2; exit 1; }
 paths=()
 for p in "${list[@]}"; do paths+=("$here/$(basename "$p")"); done
-# git apply checks a list of patches as one sequence: each against the result of the ones before
-git -C "$dir" apply --check "${paths[@]}"
+# Check them as one sequence, each against the result of the ones before (0007 needs 0006). `git apply
+# --check` alone would try each against the original tree. A scratch index: the checkout is not touched.
+tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT
+GIT_INDEX_FILE=$tmp/index git -C "$dir" read-tree HEAD
+for p in "${paths[@]}"; do GIT_INDEX_FILE=$tmp/index git -C "$dir" apply --cached "$p"; done
 if [ $check = 1 ]; then
   echo "apply.sh: ${#paths[@]} patch(es) apply cleanly to $dir"
 elif [ $am = 1 ]; then

@@ -41,6 +41,14 @@ obligation generated and proved with Kani, and two rRETL lenses in AnTT for the 
        contended-writes, and 1.43x to 1.85x with 4 writer processes.
      - Mutual exclusion is proved in Lean for any number of processes. The rest is checked over
        bounded configurations.
+   - **WLOCK2** ([docs/WLOCK2.md](docs/WLOCK2.md), `patches/0007`, on top of 0006) adds an advisory
+     queue behind the lock word, aimed at 0006's p99 with many writers: a release reserves the free
+     lock for the next waiter that asks. The word itself changes exactly as in 0006, and the file
+     format is unchanged.
+     - Mutual exclusion is proved in Lean for any number of processes whatever the queue holds, and
+       bounded bypass is checked for up to 3 processes. All tests and crash harnesses pass, and 14
+       planted faults are caught.
+     - **Not measured yet.** Its effect on p99 and throughput is unknown.
 
    The Rattle steps below start from mpedb with these patches, since every kernel will be
    measured against it.
@@ -81,10 +89,11 @@ model and proof are in `wlock1/`.
 | `tools/inventory.py` | the study's counting script: `python3 -I tools/inventory.py upstream > docs/inventory.json` |
 | `docs/STUDY.md` | the study |
 | `docs/BENCH0.md`, `bench0/` | the measurements before porting, and their code and scripts |
-| `patches/` | patches to mpedb (`series`, `apply.sh`), under mpedb's licence: RFIX1's five plain-Rust speedups (0001-0005) and WLOCK1's macOS writer lock word (0006) |
+| `patches/` | patches to mpedb (`series`, `apply.sh`), under mpedb's licence: RFIX1's five plain-Rust speedups (0001-0005), WLOCK1's macOS writer lock word (0006) and WLOCK2's queue behind it (0007) |
 | `docs/RFIX1.md`, `rfix1/` | RFIX1's tests and measurements against SQLite, and the scripts that made the patches and ran them |
 | `docs/FFIC1.md`, `ffic1/` | FFIC1: composing proofs across the boundary. The Rattle crate `kc` with its contracts and lenses (`ffic1/rattle/kc`), the Rust side over mpedb (`ffic1/rust`), the generators (`ffic1/gen`), the Kani proofs (`ffic1/kani`), the combined program and its differential tests (`ffic1/prog`), the fault injection (`ffic1/faults`) |
 | `docs/WLOCK1.md`, `wlock1/` | WLOCK1: the writer-lock study and design, the Lean proof (`wlock1/lean`), the model checker (`wlock1/model`), probes, test and benchmark scripts, and the 0006 commit message |
+| `docs/WLOCK2.md`, `wlock2/` | WLOCK2: the wake-up trace and simulator, the Lean proof (`wlock2/lean`), the model checker (`wlock2/model`), tests, crash and planted-fault scripts, and the benchmark not yet run (`wlock2/bench`) |
 
 ## Licensing
 

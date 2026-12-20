@@ -1,0 +1,28 @@
+--- a/crates/mpedb-cli/src/stress.rs
++++ b/crates/mpedb-cli/src/stress.rs
+@@ -516,7 +516,7 @@
+     // Per-op latency in µs — the contention question's other half: batching
+     // buys throughput by making each waiter wait for its batch turn, and
+     // that cost must be SHOWN, not hidden behind the ops/s headline.
+-    let mut lats: Vec<u64> = Vec::with_capacity(1 << 14);
++    let mut lats: Vec<u64> = Vec::with_capacity(1 << 22);
+     while Instant::now() < deadline {
+         let key = rng.below(INCR_KEYSPACE as u64) as i64;
+         ops += 1;
+@@ -527,8 +527,14 @@
+             Err(e) if matches!(e, mpedb::Error::DbFull) => exit_db_full("incr", &e),
+                 Err(e) => return runtime(format!("incr child: unexpected error: {e}")),
+         }
+-        lats.push(t0.elapsed().as_micros() as u64);
+-    }
++        lats.push(t0.elapsed().as_nanos() as u64);
++    }
++    // WLOCK2 bench: every latency, in ns, after the deadline
++    if let Some(dir) = std::env::var_os("WLOCK2_LAT_DIR") {
++        let raw: Vec<u8> = lats.iter().flat_map(|l| l.to_le_bytes()).collect();
++        std::fs::write(std::path::Path::new(&dir).join(format!("{}.lat", std::process::id())), raw)?;
++    }
++    lats.iter_mut().for_each(|l| *l /= 1000);
+     lats.sort_unstable();
+     let (p50, p99, latmax) = if lats.is_empty() {
+         (0, 0, 0)

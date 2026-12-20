@@ -1,0 +1,1578 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mpedb-rattle WLOCK2 <wlock2@localhost>
+Date: Sun, 20 Dec 2026 20:00:00 +0100
+Subject: [PATCH 7/7] macOS: queue the writers that wait for the lock word.
+
+With patch 0006 a release clears the lock word and wakes one waiter. The
+woken waiter looks at the word once. With many writers some process that is
+already awake nearly always holds it again, so the waiter goes back to
+sleep behind all the others. At 16 writers about five wakes in six were
+wasted, and an unlucky transaction needed dozens of them.
+
+Now a waiter claims one of 64 slots in the lock page and sleeps on that
+slot's own word. Once it has been awake it asks for the lock and spins for
+20 us. A release that finds askers reserves the free lock for the next one
+in cyclic order, and other blocking acquirers hold back for at most 50 us.
+A release that finds only sleepers frees the lock for anyone and wakes the
+next sleeper.
+
+The lock word changes exactly as before (0 -> me, dead owner -> me,
+me -> 0). The queue is advice: a waiter that dies or is stopped owns
+nothing. It costs the others 50 us if one of them is awake, else one
+sleep timeout (1 to 16 ms, as in 0006). The queue uses zeroed space
+in the lock page, so the file format is unchanged, and a process with only
+patch 0006 can share the file. The flock fallback is untouched.
+
+The model, the proof and the open points are in mpedb-rattle's
+docs/WLOCK2.md. The effect on latency and throughput is NOT measured yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/mpedb-core/src/os.rs                  |  66 ++--
+ crates/mpedb-core/src/os/word_queue.rs       | 383 ++++++++++++++++++++++
+ crates/mpedb-core/src/os/word_queue/tests.rs | 465 +++++++++++++++++++++++++++
+ crates/mpedb-core/src/shm.rs                 |  13 +
+ crates/mpedb-core/src/shm/pages.rs           |  21 +-
+ crates/mpedb-core/src/shm/tests.rs           | 139 ++++----
+ crates/mpedb-core/tests/wlock_kill.rs        | 155 ++++++++-
+ 7 files changed, 1149 insertions(+), 93 deletions(-)
+
+diff --git a/crates/mpedb-core/src/os.rs b/crates/mpedb-core/src/os.rs
+index c5b26bc..fc5a687 100644
+--- a/crates/mpedb-core/src/os.rs
++++ b/crates/mpedb-core/src/os.rs
+@@ -823,8 +823,14 @@ pub use win_lock::WriterLock;
+ // - An image that is gone never comes back, so the CAS cannot hand over a lock
+ //   its owner still uses.
+ //
++// Which waiter gets the word next is [`word_queue`]'s (WLOCK2). It is advice:
++// the word itself changes only as above.
++//
+ // The model of this protocol and its proofs are in mpedb-rattle's `wlock1/`
+-// (docs/WLOCK1.md).
++// and `wlock2/` (docs/WLOCK1.md, docs/WLOCK2.md).
++
++#[cfg(target_os = "macos")]
++pub mod word_queue;
+ 
+ /// The word-lock protocol (macOS). Pure functions over the shared word; the
+ /// process-local level (re-entrancy, threads of one process) is
+@@ -844,16 +850,16 @@ pub mod word_lock {
+     const IDV_SHIFT: u32 = 32;
+     const IDV_MASK: u64 = (1 << IDV_BITS) - 1;
+     const START_MASK: u64 = (1 << IDV_SHIFT) - 1;
+-    const ID_MASK: u64 = !WAIT;
++    pub(super) const ID_MASK: u64 = !WAIT;
+ 
+     /// How long a waiter sleeps before it looks at the owner itself, at first
+     /// and at most. The first sleep is also how soon a dead owner is noticed.
+-    const FIRST_SLEEP: Duration = Duration::from_millis(1);
+-    const MAX_SLEEP: Duration = Duration::from_millis(16);
++    pub(super) const FIRST_SLEEP: Duration = Duration::from_millis(1);
++    pub(super) const MAX_SLEEP: Duration = Duration::from_millis(16);
+     /// Loads of the word before the first sleep. A transaction holds the lock
+     /// for microseconds, so this buys a hand-off between two processes, not
+     /// a wait.
+-    const SPINS: u32 = 64;
++    pub(super) const SPINS: u32 = 64;
+ 
+     /// The identity word of a process image: its pid, its start time in µs
+     /// and its `p_idversion`. `None` for a pid that does not fit (0, or 2^17
+@@ -1021,6 +1027,19 @@ pub mod word_lock {
+         }
+     }
+ 
++    /// [`owner_dead`]'s quick half, for a waiter's identity: one `proc_pidinfo`
++    /// (about 0.2 µs) where `sysctl` costs 8. True only when the image is
++    /// definitely gone: no such process (a zombie counts as none here), or
++    /// another idversion. A pid reused with the same 14 idversion bits
++    /// answers false; a waiter owns nothing, so that costs no more than a
++    /// wait.
++    pub fn image_gone(w: u64) -> bool {
++        match proc_idversion(pid_of(w)) {
++            Some(v) => u64::from(v) & IDV_MASK != idv_of(w),
++            None => std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH),
++        }
++    }
++
+     // `__ulock_wait` / `__ulock_wake` (libsystem_kernel, macOS 10.12+), looked
+     // up once. `os_sync_wait_on_address` is the public face of the same
+     // call but needs macOS 14.4. The private `UL_COMPARE_AND_WAIT64` keys on
+@@ -1051,7 +1070,7 @@ pub mod word_lock {
+     /// Sleep while `word == expected`, at most `timeout`. True when it timed
+     /// out. Without `__ulock_*` this is a short sleep that always reports a
+     /// timeout, which makes the caller poll (correct, only busier).
+-    fn sleep_on(word: &AtomicU64, expected: u64, timeout: Duration) -> bool {
++    pub(super) fn sleep_on(word: &AtomicU64, expected: u64, timeout: Duration) -> bool {
+         let us = timeout.as_micros().clamp(1, u128::from(u32::MAX)) as u32;
+         match ulock() {
+             Some((wait, _)) => {
+@@ -1081,15 +1100,19 @@ pub mod word_lock {
+         }
+     }
+ 
+-    fn wake_one(word: &AtomicU64) {
+-        if let Some((_, wake)) = ulock() {
+-            // -ENOENT (nobody asleep) is the common answer and needs nothing.
+-            unsafe { wake(UL_COMPARE_AND_WAIT64_SHARED | ULF_NO_ERRNO, word.as_ptr().cast(), 0) };
+-        }
++    /// Wake one sleeper. False if there was none (-ENOENT).
++    pub(super) fn wake_one(word: &AtomicU64) -> bool {
++        ulock().is_some_and(|(_, wake)| {
++            unsafe { wake(UL_COMPARE_AND_WAIT64_SHARED | ULF_NO_ERRNO, word.as_ptr().cast(), 0) >= 0 }
++        })
+     }
+ 
+     /// Acquire `word` for `me`, blocking. Returns only holding it. The caller
+     /// holds the process-local level, so one thread per process is here.
++    ///
++    /// This and [`release`] are the protocol without the queue, as a build
++    /// with only patch 0006 runs it. The tests use them as that other build.
++    #[cfg(test)]
+     pub fn acquire(word: &AtomicU64, me: u64) {
+         let mut sleep = FIRST_SLEEP;
+         let mut spins = 0;
+@@ -1157,7 +1180,7 @@ pub mod word_lock {
+         let w = word.load(Ordering::Relaxed);
+         if w == 0 {
+             return word
+-                .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
++                .compare_exchange(0, me, Ordering::SeqCst, Ordering::Relaxed)
+                 .is_ok();
+         }
+         if w & ID_MASK == me {
+@@ -1183,6 +1206,7 @@ pub mod word_lock {
+     /// Release `word` if `me` holds it, and wake one sleeper if any may be
+     /// asleep. A word that no longer names `me` is left alone: clearing it
+     /// would release somebody else's lock.
++    #[cfg(test)]
+     pub fn release(word: &AtomicU64, me: u64) {
+         let mut cur = me;
+         loop {
+@@ -1627,7 +1651,7 @@ mod macos_lock {
+         /// WLOCK1 blocking acquire: the local mutex (re-entrancy → Err), the
+         /// sidecar's shared lock, then the word. On Err nothing is held.
+         #[cfg(target_os = "macos")]
+-        pub fn lock_word(&self, word: &std::sync::atomic::AtomicU64) -> Result<()> {
++        pub fn lock_word(&self, queue: super::word_queue::Queue<'_>) -> Result<()> {
+             let m = self.inner.local_mtx;
+             match unsafe { libc::pthread_mutex_lock(m) } {
+                 0 => {}
+@@ -1647,14 +1671,14 @@ mod macos_lock {
+                     ));
+                 }
+             };
+-            super::word_lock::acquire(word, me);
++            queue.acquire(me);
+             Ok(())
+         }
+ 
+         /// WLOCK1 non-blocking acquire: Ok(Some(())) held, Ok(None) if another
+         /// thread or process holds it.
+         #[cfg(target_os = "macos")]
+-        pub fn trylock_word(&self, word: &std::sync::atomic::AtomicU64) -> Result<Option<()>> {
++        pub fn trylock_word(&self, queue: super::word_queue::Queue<'_>) -> Result<Option<()>> {
+             let m = self.inner.local_mtx;
+             match unsafe { libc::pthread_mutex_trylock(m) } {
+                 0 => {}
+@@ -1665,7 +1689,13 @@ mod macos_lock {
+             let got = match (self.hold_shared(false), super::word_lock::my_id()) {
+                 (Ok(true), Some(me)) => {
+                     let mut suspect = self.inner.suspect.lock().unwrap_or_else(|e| e.into_inner());
+-                    super::word_lock::try_acquire(word, me, &mut suspect)
++                    let got = super::word_lock::try_acquire(&queue.head.word, me, &mut suspect);
++                    if got {
++                        // One look cannot wait for a reservation, so it does
++                        // not honour one. The waiter keeps its place.
++                        queue.taken(None, false);
++                    }
++                    got
+                 }
+                 (Ok(false), _) => false,
+                 (Err(e), _) => {
+@@ -1690,9 +1720,9 @@ mod macos_lock {
+         /// WLOCK1 release: the word, then the local mutex. The sidecar's
+         /// shared lock stays.
+         #[cfg(target_os = "macos")]
+-        pub fn unlock_word(&self, word: &std::sync::atomic::AtomicU64) {
++        pub fn unlock_word(&self, queue: super::word_queue::Queue<'_>) {
+             if let Some(me) = super::word_lock::my_id() {
+-                super::word_lock::release(word, me);
++                queue.release(me);
+             }
+             unsafe { libc::pthread_mutex_unlock(self.inner.local_mtx) };
+         }
+diff --git a/crates/mpedb-core/src/os/word_queue.rs b/crates/mpedb-core/src/os/word_queue.rs
+new file mode 100644
+index 0000000..ecf8ebd
+--- /dev/null
++++ b/crates/mpedb-core/src/os/word_queue.rs
+@@ -0,0 +1,383 @@
++//! Who gets the writer lock next (WLOCK2, macOS): an advisory queue next to
++//! the lock word of [`super::word_lock`].
++//!
++//! **What was wrong.** A release cleared the word and woke one waiter. The
++//! woken waiter looked once; a process that was already awake nearly always
++//! held the word again, so it went back to sleep without a spin, behind every
++//! other sleeper. About five wakes in six were wasted at 16 processes, and a
++//! waiter needed a string of them (docs/WLOCK2.md §2).
++//!
++//! **What this does.**
++//!
++//! - A waiter claims one of [`SLOTS`] slots, with one CAS of its identity, and
++//!   sleeps on that slot's own sequence word, so a release can wake exactly it.
++//! - Once it has been awake again it ASKS, and spins for a moment.
++//! - A release that finds askers RESERVES the free lock for the next one in
++//!   cyclic order. Other blocking acquirers hold back for at most
++//!   [`PATIENCE`].
++//! - A release that finds only sleepers frees the lock for anyone and wakes
++//!   the next sleeper, so nothing stands idle while that one wakes up.
++//!
++//! **Nothing here is the lock.** The word changes exactly as it did before the
++//! queue: `0 → me`, `dead owner → me`, `me → 0`. No release ever makes a
++//! waiter the owner, so a waiter that dies, or is merely stopped, owns
++//! nothing. It costs the others one [`PATIENCE`] if one of them is awake, else
++//! one sleep (they all have a timeout, 1 to 16 ms), and then it has to ask
++//! again. Every field may be stale or wrong without breaking mutual
++//! exclusion, and a process that knows nothing of the queue (patch 0006's
++//! protocol) can share the file.
++//!
++//! **Who writes what.** `reserved`, `cursor` and `turns` are written only by
++//! the owner of the word. A waiter sets its own bits and its own slot. Bits
++//! are cleared, and slots freed, only by the owner: for itself when it has
++//! the lock, or for a claimant that is gone.
++
++use super::word_lock::{self, FIRST_SLEEP, ID_MASK, MAX_SLEEP, SPINS, WAIT};
++use std::sync::atomic::{fence, AtomicU64, Ordering};
++use std::time::{Duration, Instant};
++
++/// Waiters the queue can order. Only one thread per process waits here, so
++/// this counts processes. One more than this still gets the lock, in no order.
++pub const SLOTS: usize = 64;
++
++/// How long a free lock is kept for the waiter it is reserved for. It covers
++/// waking a process (12-35 µs); after it, anyone may take the lock.
++const PATIENCE: Duration = Duration::from_micros(50);
++/// How long a waiter that has asked spins before it sleeps again. The next
++/// release is for it, and is usually one short transaction away.
++const ASK_SPIN: Duration = Duration::from_micros(20);
++/// Every this many releases with waiters, also wake one sleeper on the word
++/// itself: a process without a slot, or one that does not know the queue.
++const WORD_WAKE_EVERY: u64 = 16;
++
++/// The lock word and the queue's words, in the mapping. All-zero is empty.
++#[repr(C)]
++pub struct Head {
++    /// The lock ([`super::word_lock`]): 0 free, else its owner.
++    pub word: AtomicU64,
++    /// Bit i: slot i is claimed. Set after the slot's `id`, cleared before it.
++    pub claimed: AtomicU64,
++    /// Bit i: the claimant of slot i has been awake and asks for the lock.
++    pub asked: AtomicU64,
++    /// Slot + 1 of the waiter a free lock is kept for, or 0.
++    pub reserved: AtomicU64,
++    /// The slot to look at first.
++    pub cursor: AtomicU64,
++    /// Releases that found a waiter.
++    pub turns: AtomicU64,
++}
++
++#[repr(C)]
++pub struct Slot {
++    /// The waiter's identity word, or 0.
++    pub id: AtomicU64,
++    /// What the claimant sleeps on. Bit 0: it may be asleep. The rest counts
++    /// pokes, so a poke between its last look and its sleep is not lost.
++    pub seq: AtomicU64,
++}
++
++#[derive(Clone, Copy)]
++pub struct Queue<'a> {
++    pub head: &'a Head,
++    pub slots: &'a [Slot; SLOTS],
++}
++
++enum Look {
++    Taken,
++    /// Free, but kept for another waiter for now.
++    Reserved,
++    Held(u64),
++}
++
++/// The reservation this caller is holding back for, and since when.
++#[derive(Default)]
++struct Patience(Option<(u64, Instant)>);
++
++impl Patience {
++    fn over(&mut self, reserved: u64) -> bool {
++        match self.0 {
++            Some((r, since)) if r == reserved => since.elapsed() >= PATIENCE,
++            _ => {
++                self.0 = Some((reserved, Instant::now()));
++                false
++            }
++        }
++    }
++}
++
++/// The first set bit of `bits` at or after `from`, cyclically.
++fn next(bits: u64, from: u64) -> Option<usize> {
++    let from = (from % SLOTS as u64) as u32;
++    (bits != 0).then(|| ((bits.rotate_right(from).trailing_zeros() + from) % SLOTS as u32) as usize)
++}
++
++impl Queue<'_> {
++    /// Acquire the lock for `me`, blocking. The caller holds the process-local
++    /// level, so one thread per process is here.
++    pub fn acquire(&self, me: u64) {
++        let word = &self.head.word;
++        let mut patience = Patience::default();
++        let mut spins = 0;
++        loop {
++            match self.look(me, None, &mut patience) {
++                Look::Taken => return,
++                Look::Reserved => {}
++                Look::Held(_) if spins == SPINS => break,
++                Look::Held(_) => spins += 1,
++            }
++            std::hint::spin_loop();
++        }
++        let mut slot = None;
++        let mut sleep = FIRST_SLEEP;
++        // When this caller last woke up. From then on it asks.
++        let mut awake: Option<Instant> = None;
++        loop {
++            slot = slot.or_else(|| self.claim(me));
++            // Read before everything that decides to sleep: a poke after this
++            // changes it, and the sleep returns at once.
++            let seen = slot.map_or(0, |i| self.slots[i].seq.load(Ordering::Acquire));
++            if let (Some(i), Some(_)) = (slot, awake) {
++                if self.head.asked.load(Ordering::Relaxed) & (1 << i) == 0 {
++                    self.head.asked.fetch_or(1 << i, Ordering::SeqCst);
++                }
++            }
++            // SeqCst, after the claim and the ask: either this sees the
++            // release, or the release sees them.
++            let w = match self.look(me, Some(slot), &mut patience) {
++                Look::Taken => return,
++                Look::Reserved => {
++                    std::hint::spin_loop();
++                    continue;
++                }
++                Look::Held(w) => w,
++            };
++            let held = w | WAIT;
++            if w != held && word.compare_exchange(w, held, Ordering::AcqRel, Ordering::Relaxed).is_err() {
++                continue;
++            }
++            if awake.is_some_and(|t| t.elapsed() < ASK_SPIN) {
++                for _ in 0..32 {
++                    if word.load(Ordering::Relaxed) != held {
++                        break;
++                    }
++                    std::hint::spin_loop();
++                }
++                continue;
++            }
++            let timed_out = match slot {
++                Some(i) => {
++                    let seq = &self.slots[i].seq;
++                    let asleep = seen | 1;
++                    if seen != asleep
++                        && seq.compare_exchange(seen, asleep, Ordering::AcqRel, Ordering::Relaxed).is_err()
++                    {
++                        continue;
++                    }
++                    let timed_out = word_lock::sleep_on(seq, asleep, sleep);
++                    if timed_out {
++                        seq.fetch_and(!1, Ordering::Relaxed);
++                    }
++                    timed_out
++                }
++                None => word_lock::sleep_on(word, held, sleep),
++            };
++            awake = Some(Instant::now());
++            if timed_out && word.load(Ordering::Relaxed) == held {
++                // A whole sleep, and the word is as it was. Ask about the owner.
++                if word_lock::owner_dead(held) {
++                    if word.compare_exchange(held, me | WAIT, Ordering::Acquire, Ordering::Relaxed).is_ok() {
++                        self.taken(slot, false);
++                        return;
++                    }
++                    continue;
++                }
++                sleep = (sleep * 2).min(MAX_SLEEP);
++            }
++        }
++    }
++
++    /// Look at the word, and take it if it is free and not kept for another
++    /// waiter. `queued` is `None` before this caller has queued, else its
++    /// slot, if it got one.
++    fn look(&self, me: u64, queued: Option<Option<usize>>, patience: &mut Patience) -> Look {
++        let word = &self.head.word;
++        let w = word.load(Ordering::SeqCst);
++        if w & ID_MASK == me {
++            // Our own identity, but no thread of this process holds the lock:
++            // left by an image of it that exec'd (see `word_lock::acquire`).
++            // Nobody else ever writes our identity.
++            fence(Ordering::Acquire);
++            self.taken(queued.flatten(), false);
++            return Look::Taken;
++        }
++        if w != 0 {
++            patience.0 = None;
++            return Look::Held(w);
++        }
++        let slot = queued.flatten();
++        let reserved = self.head.reserved.load(Ordering::Relaxed);
++        let others = reserved != 0 && slot.is_none_or(|i| reserved != i as u64 + 1);
++        let overdue = others && patience.over(reserved);
++        if others && !overdue {
++            return Look::Reserved;
++        }
++        // Others may be asleep: take it with WAIT set, so that our release
++        // looks for them.
++        let want = if queued.is_some() || overdue { me | WAIT } else { me };
++        if word.compare_exchange(0, want, Ordering::SeqCst, Ordering::Relaxed).is_err() {
++            return Look::Reserved; // somebody was faster: look again
++        }
++        // The reservation may be newer than the look at it above: others can
++        // have held and released the lock since. Only the owner changes it, so
++        // now it is settled. If the lock is another waiter's after all, give
++        // it back.
++        let now = self.head.reserved.load(Ordering::Relaxed);
++        if now != 0 && slot.is_none_or(|i| now != i as u64 + 1) && !(overdue && now == reserved) {
++            word.swap(0, Ordering::SeqCst);
++            self.poke((now - 1) as usize % SLOTS);
++            return Look::Reserved;
++        }
++        self.taken(slot, overdue);
++        Look::Taken
++    }
++
++    /// This caller now owns the word: settle the reservation, and give up its
++    /// own place in the queue. `overdue`: the waiter it was kept for did not
++    /// come in time, so it must ask again, and the turn passes to the next.
++    ///
++    /// While anyone asks, the word carries WAIT, so every release sees to the
++    /// askers. An asker sets its bit and then looks at the word; this takes
++    /// the word and then looks at the bits (SeqCst, all four): either this
++    /// sees the ask, or the asker sees this owner and sets WAIT itself.
++    pub fn taken(&self, slot: Option<usize>, overdue: bool) {
++        let h = self.head;
++        let reserved = h.reserved.load(Ordering::Relaxed);
++        if reserved != 0 {
++            h.reserved.store(0, Ordering::Relaxed);
++            let i = (reserved - 1) % SLOTS as u64;
++            if overdue {
++                h.asked.fetch_and(!(1 << i), Ordering::Relaxed);
++            }
++            if overdue || slot == Some(i as usize) {
++                h.cursor.store(i + 1, Ordering::Relaxed);
++            }
++        }
++        if let Some(i) = slot {
++            let bit = 1u64 << i;
++            // It got the lock without a reservation. That counts as its turn,
++            // unless somebody has asked: they keep their order.
++            if reserved == 0 && h.asked.load(Ordering::Relaxed) & !bit == 0 {
++                h.cursor.store(i as u64 + 1, Ordering::Relaxed);
++            }
++            h.asked.fetch_and(!bit, Ordering::Relaxed);
++            h.claimed.fetch_and(!bit, Ordering::Relaxed);
++            self.slots[i].id.store(0, Ordering::Release);
++        }
++        if h.asked.load(Ordering::SeqCst) != 0 {
++            h.word.fetch_or(WAIT, Ordering::Relaxed);
++        }
++    }
++
++    /// Release the word if `me` holds it, and see to the next waiter. A word
++    /// that names somebody else is left alone.
++    pub fn release(&self, me: u64) {
++        let h = self.head;
++        match h.word.compare_exchange(me, 0, Ordering::Release, Ordering::Acquire) {
++            Ok(_) => return,
++            Err(now) if now == me | WAIT => {}
++            Err(_) => return,
++        }
++        // Still the owner. Nothing but a waiter's WAIT changes the word now,
++        // and that is set.
++        let turn = h.turns.load(Ordering::Relaxed).wrapping_add(1);
++        h.turns.store(turn, Ordering::Relaxed);
++        let asker = self.pick(&h.asked, me);
++        h.reserved.store(asker.map_or(0, |i| i as u64 + 1), Ordering::Relaxed);
++        let sleeper = if asker.is_none() { self.pick(&h.claimed, me) } else { None };
++        let from = h.cursor.load(Ordering::Relaxed);
++        // SeqCst, before the look at `claimed` below: a waiter that this
++        // release has not seen sees the release.
++        if h.word.compare_exchange(me | WAIT, 0, Ordering::SeqCst, Ordering::Relaxed).is_err() {
++            return;
++        }
++        if let Some(i) = asker {
++            self.poke(i);
++            return;
++        }
++        // One sleeper that really wakes is enough: it takes the lock, or
++        // finds it held and sets WAIT again.
++        let mut rest = h.claimed.load(Ordering::SeqCst);
++        let mut at = sleeper.or_else(|| next(rest, from));
++        while let Some(i) = at {
++            if self.poke(i) {
++                break;
++            }
++            rest &= !(1 << i);
++            at = next(rest, i as u64);
++        }
++        if sleeper.is_none() || turn.is_multiple_of(WORD_WAKE_EVERY) {
++            word_lock::wake_one(&h.word);
++        }
++    }
++
++    /// The next live claimant in `bits`, from the cursor on. Called by the
++    /// owner of the word, which also clears away claimants that are gone.
++    fn pick(&self, bits: &AtomicU64, me: u64) -> Option<usize> {
++        let mut b = bits.load(Ordering::SeqCst);
++        let from = self.head.cursor.load(Ordering::Relaxed);
++        while let Some(i) = next(b, from) {
++            let id = self.slots[i].id.load(Ordering::Acquire);
++            if id != 0 && id != me && !word_lock::image_gone(id) {
++                return Some(i);
++            }
++            b &= !(1 << i);
++            self.head.asked.fetch_and(!(1 << i), Ordering::Relaxed);
++            self.head.claimed.fetch_and(!(1 << i), Ordering::Relaxed);
++            // a CAS: `claim` may have taken the dead claimant's slot by now
++            let _ = self.slots[i].id.compare_exchange(id, 0, Ordering::Release, Ordering::Relaxed);
++        }
++        None
++    }
++
++    /// Make the claimant of slot `i` look at the word. True if it was asleep
++    /// and is now waking up.
++    fn poke(&self, i: usize) -> bool {
++        let seq = &self.slots[i].seq;
++        let mut cur = seq.load(Ordering::Relaxed);
++        // bit 0 off, and a value not used before
++        while let Err(now) =
++            seq.compare_exchange(cur, (cur | 1).wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
++        {
++            cur = now;
++        }
++        cur & 1 != 0 && word_lock::wake_one(seq)
++    }
++
++    /// Claim a slot for `me`. `None`: all are taken.
++    fn claim(&self, me: u64) -> Option<usize> {
++        let start = word_lock::pid_of(me) as usize;
++        let at = |k: usize| (start + k) % SLOTS;
++        let take = |i: usize, from: u64| {
++            self.slots[i].id.compare_exchange(from, me, Ordering::SeqCst, Ordering::Relaxed).is_ok()
++        };
++        let mine = (0..SLOTS).map(at).find(|&i| match self.slots[i].id.load(Ordering::Acquire) {
++            0 => take(i, 0),
++            // left by an image of this process whose identity is ours too
++            id => id == me,
++        });
++        // A claimant that died before it set its bit is never picked, so no
++        // release clears it away.
++        let mine = mine.or_else(|| {
++            (0..SLOTS).map(at).find(|&i| {
++                let id = self.slots[i].id.load(Ordering::Acquire);
++                let claimed = self.head.claimed.load(Ordering::SeqCst) & (1 << i) != 0;
++                id != 0 && !claimed && word_lock::image_gone(id) && take(i, id)
++            })
++        })?;
++        self.head.claimed.fetch_or(1 << mine, Ordering::SeqCst);
++        Some(mine)
++    }
++}
++
++#[cfg(test)]
++pub(crate) mod tests;
+diff --git a/crates/mpedb-core/src/os/word_queue/tests.rs b/crates/mpedb-core/src/os/word_queue/tests.rs
+new file mode 100644
+index 0000000..2bb631f
+--- /dev/null
++++ b/crates/mpedb-core/src/os/word_queue/tests.rs
+@@ -0,0 +1,465 @@
++//! Threads stand in for processes, each with the identity of a live sleeper
++//! process, so a test can kill or stop "the process" of a waiter.
++
++use super::word_lock::{encode, owner_dead, proc_idversion, proc_state, ProcState};
++use super::*;
++use std::process::{Child, Command, Stdio};
++use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
++
++struct Area {
++    head: Head,
++    slots: [Slot; SLOTS],
++}
++
++impl Area {
++    fn new() -> &'static Area {
++        // All-zero, as format leaves it.
++        Box::leak(Box::new(unsafe { std::mem::zeroed() }))
++    }
++    fn q(&'static self) -> Queue<'static> {
++        Queue { head: &self.head, slots: &self.slots }
++    }
++    fn word(&self) -> u64 {
++        self.head.word.load(SeqCst)
++    }
++    /// No claim, no ask and no reservation is left behind.
++    fn assert_empty(&self) {
++        assert_eq!(self.word(), 0);
++        assert_eq!(self.head.claimed.load(SeqCst), 0);
++        assert_eq!(self.head.asked.load(SeqCst), 0);
++        assert_eq!(self.head.reserved.load(SeqCst), 0);
++        assert!(self.slots.iter().all(|s| s.id.load(SeqCst) == 0));
++    }
++}
++
++struct Proc(Child, u64);
++impl Proc {
++    fn new() -> Proc {
++        let c = Command::new("/bin/sleep").arg("120").stdin(Stdio::null()).spawn().unwrap();
++        let ProcState::Live(start) = proc_state(c.id()) else { panic!("sleeper not live") };
++        let id = encode(c.id(), start, proc_idversion(c.id()).unwrap()).unwrap();
++        Proc(c, id)
++    }
++    fn kill(&mut self) {
++        self.0.kill().unwrap();
++        self.0.wait().unwrap();
++    }
++}
++impl Drop for Proc {
++    fn drop(&mut self) {
++        let _ = self.0.kill();
++        let _ = self.0.wait();
++    }
++}
++
++/// Run a test body that waits for the lock, and fail if it never returns: a
++/// protocol mistake here is often a wait without an end. The body has its own
++/// thread, which is left behind then and ends with the process.
++pub(crate) fn bounded(what: &str, body: impl FnOnce() + Send + 'static) {
++    let (tx, rx) = std::sync::mpsc::channel();
++    let t = std::thread::spawn(move || {
++        body();
++        let _ = tx.send(());
++    });
++    match rx.recv_timeout(Duration::from_secs(30)) {
++        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("still waiting for the lock after 30 s: {what}"),
++        // done, or the body panicked: pass that on
++        _ => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
++    }
++}
++
++fn until(what: &str, f: impl Fn() -> bool) {
++    let t = Instant::now();
++    while !f() {
++        assert!(t.elapsed() < Duration::from_secs(10), "timed out: {what}");
++        std::thread::sleep(Duration::from_micros(200));
++    }
++}
++
++/// Put a claim in slot `i` by hand, as a waiter that then does nothing.
++fn plant(a: &Area, i: usize, id: u64, asked: bool) {
++    a.slots[i].id.store(id, SeqCst);
++    a.head.claimed.fetch_or(1 << i, SeqCst);
++    if asked {
++        a.head.asked.fetch_or(1 << i, SeqCst);
++    }
++}
++
++#[test]
++fn next_is_cyclic() {
++    assert_eq!(next(0, 5), None);
++    assert_eq!(next(0b1001, 0), Some(0));
++    assert_eq!(next(0b1001, 1), Some(3));
++    assert_eq!(next(0b1001, 4), Some(0));
++    assert_eq!(next(1 << 63, 64), Some(63));
++    assert_eq!(next(u64::MAX, 63), Some(63));
++}
++
++#[test]
++fn image_gone_only_when_definite() {
++    let mut p = Proc::new();
++    assert!(!word_lock::image_gone(p.1));
++    assert!(!word_lock::image_gone(p.1 | WAIT), "WAIT is not part of the identity");
++    let other_image = encode(p.0.id(), 0, proc_idversion(p.0.id()).unwrap() + 1).unwrap();
++    assert!(word_lock::image_gone(other_image));
++    p.0.kill().unwrap();
++    until("a zombie counts as gone", || word_lock::image_gone(p.1));
++    p.0.wait().unwrap();
++    assert!(word_lock::image_gone(p.1));
++    // another user's process answers
++    assert!(!word_lock::image_gone(encode(1, 0, proc_idversion(1).unwrap()).unwrap()));
++}
++
++#[test]
++fn uncontended_is_one_cas_each_way_and_leaves_nothing() {
++    bounded("uncontended is one cas each way and leaves nothing", || {
++        let (a, p) = (Area::new(), Proc::new());
++        for _ in 0..1000 {
++            a.q().acquire(p.1);
++            assert_eq!(a.word(), p.1, "no WAIT without a waiter");
++            a.q().release(p.1);
++        }
++        assert_eq!(a.head.turns.load(SeqCst), 0, "the release never looked for waiters");
++        a.assert_empty();
++    });
++}
++
++/// `queue` workers with the queue and `plain` ones with patch 0006's loop, on
++/// one word. None may be inside together, and all must finish.
++fn hammer(queue: usize, plain: usize, rounds: usize) {
++    bounded("hammer", move || hammer_body(queue, plain, rounds));
++}
++
++fn hammer_body(queue: usize, plain: usize, rounds: usize) {
++    let a = Area::new();
++    let inside = AtomicUsize::new(0);
++    let total = AtomicUsize::new(0);
++    let procs: Vec<Proc> = (0..queue + plain).map(|_| Proc::new()).collect();
++    std::thread::scope(|s| {
++        for (k, p) in procs.iter().enumerate() {
++            let (inside, total, id) = (&inside, &total, p.1);
++            s.spawn(move || {
++                for _ in 0..rounds {
++                    if k < queue {
++                        a.q().acquire(id);
++                    } else {
++                        word_lock::acquire(&a.head.word, id);
++                    }
++                    assert_eq!(inside.fetch_add(1, SeqCst), 0, "two owners");
++                    assert_eq!(a.word() & ID_MASK, id);
++                    total.fetch_add(1, Ordering::Relaxed);
++                    inside.fetch_sub(1, SeqCst);
++                    if k < queue {
++                        a.q().release(id);
++                    } else {
++                        word_lock::release(&a.head.word, id);
++                    }
++                }
++            });
++        }
++    });
++    assert_eq!(total.load(SeqCst), (queue + plain) * rounds);
++    if plain > 0 {
++        a.head.reserved.store(0, SeqCst); // a 0006 owner does not clear it
++    }
++    a.assert_empty();
++}
++
++#[test]
++fn mutual_exclusion_with_the_queue() {
++    hammer(6, 0, 2_000);
++}
++
++/// A process that runs patch 0006 as it is shares the file.
++#[test]
++fn mutual_exclusion_and_progress_next_to_patch_0006() {
++    hammer(3, 3, 1_000);
++}
++
++/// More waiters than slots: the rest wait on the word, and all get through.
++#[test]
++fn more_waiters_than_slots() {
++    bounded("more waiters than slots", || {
++        let a = Area::new();
++        let owner = Proc::new();
++        let fillers: Vec<Proc> = (0..4).map(|_| Proc::new()).collect();
++        for i in 0..SLOTS {
++            plant(a, i, fillers[i % 4].1, false);
++        }
++        let waiter = Proc::new();
++        assert_eq!(a.q().claim(waiter.1), None);
++        a.q().acquire(owner.1);
++        std::thread::scope(|s| {
++            let t = s.spawn(|| a.q().acquire(waiter.1));
++            until("the waiter sets WAIT", || a.word() & WAIT != 0);
++            a.q().release(owner.1);
++            t.join().unwrap();
++        });
++        assert_eq!(a.word() & ID_MASK, waiter.1);
++        a.q().release(waiter.1);
++    });
++}
++
++/// The cyclic order: with three askers, each release reserves the lock for the
++/// next one, and nobody who asked is passed by a process that has not.
++#[test]
++fn a_release_reserves_for_the_next_asker_in_turn() {
++    let a = Area::new();
++    let ps: Vec<Proc> = (0..4).map(|_| Proc::new()).collect();
++    let q = a.q();
++    for (i, slot) in [(0usize, 7usize), (1, 20), (2, 63)] {
++        plant(a, slot, ps[i].1, true);
++    }
++    a.head.cursor.store(20, SeqCst);
++    let mut order = vec![];
++    for _ in 0..3 {
++        a.head.word.store(ps[3].1 | WAIT, SeqCst);
++        q.release(ps[3].1);
++        assert_eq!(a.word(), 0, "a reservation is not ownership");
++        let slot = a.head.reserved.load(SeqCst) as usize - 1;
++        order.push(slot);
++        let who = a.slots[slot].id.load(SeqCst);
++        let mut patience = Patience::default();
++        // a newcomer holds back, without taking the lock and giving it back
++        // (that pokes the waiter); the one it is for takes it
++        let seq = a.slots[slot].seq.load(SeqCst);
++        assert!(matches!(q.look(ps[3].1, None, &mut patience), Look::Reserved));
++        assert_eq!(a.slots[slot].seq.load(SeqCst), seq, "the newcomer took the lock");
++        assert!(matches!(q.look(who, Some(Some(slot)), &mut patience), Look::Taken));
++        assert_eq!(a.word(), who | WAIT);
++        assert_eq!(a.head.reserved.load(SeqCst), 0);
++        a.head.word.store(0, SeqCst);
++    }
++    assert_eq!(order, [20, 63, 7]);
++    a.assert_empty();
++}
++
++/// Whoever takes the word while somebody asks carries WAIT, so its release
++/// sees to the asker, also when it slipped in past a reservation.
++#[test]
++fn an_owner_sees_the_askers() {
++    let a = Area::new();
++    let (asker, quick) = (Proc::new(), Proc::new());
++    plant(a, 11, asker.1, true);
++    a.head.reserved.store(12, SeqCst);
++    a.head.word.store(quick.1, SeqCst); // as try_acquire leaves it
++    a.q().taken(None, false);
++    assert_eq!(a.word(), quick.1 | WAIT);
++    assert_eq!(a.head.asked.load(SeqCst), 1 << 11, "the asker keeps its place");
++    a.q().release(quick.1);
++    assert_eq!(a.head.reserved.load(SeqCst), 12);
++}
++
++/// A look at `reserved` can be older than the CAS that takes the word. Taking
++/// the lock and finding it kept for another waiter gives it back, and wakes
++/// that waiter. (Here `reserved` changes at any moment, so some looks see it
++/// change under them; nothing else pokes the slot.)
++#[test]
++fn a_lock_reserved_meanwhile_is_given_back() {
++    let a = Area::new();
++    let (waiter, quick) = (Proc::new(), Proc::new());
++    plant(a, 4, waiter.1, false);
++    let stop = AtomicBool::new(false);
++    let given_back = std::thread::scope(|s| {
++        s.spawn(|| {
++            while !stop.load(SeqCst) {
++                a.head.reserved.store(5, SeqCst);
++                a.head.reserved.store(0, SeqCst);
++            }
++        });
++        let t = Instant::now();
++        let mut seen = false;
++        while !seen && t.elapsed() < Duration::from_secs(10) {
++            match a.q().look(quick.1, None, &mut Patience::default()) {
++                Look::Taken => a.head.word.store(0, SeqCst),
++                Look::Reserved => assert_eq!(a.word(), 0, "holding back, it owns nothing"),
++                Look::Held(w) => panic!("nobody else is here: {w:#x}"),
++            }
++            seen = a.slots[4].seq.load(SeqCst) != 0;
++        }
++        stop.store(true, SeqCst);
++        seen
++    });
++    assert!(given_back, "the lock was never given back");
++}
++
++/// A waiter that has asked is served although a process that never sleeps
++/// keeps coming back for the lock.
++#[test]
++fn an_asker_is_not_passed_for_long() {
++    bounded("an asker is not passed for long", || {
++        let a = Area::new();
++        let (hog, waiter) = (Proc::new(), Proc::new());
++        let stop = AtomicBool::new(false);
++        std::thread::scope(|s| {
++            s.spawn(|| {
++                while !stop.load(SeqCst) {
++                    a.q().acquire(hog.1);
++                    let t = Instant::now();
++                    while t.elapsed() < Duration::from_micros(200) {
++                        std::hint::spin_loop();
++                    }
++                    a.q().release(hog.1);
++                }
++            });
++            for _ in 0..50 {
++                a.q().acquire(waiter.1);
++                a.q().release(waiter.1);
++            }
++            // the hog's sections are far longer than its gaps: without the
++            // reservation the waiter would see the word free only by luck
++            stop.store(true, SeqCst);
++        });
++        a.assert_empty();
++    });
++}
++
++/// A dead asker: the owner's release clears it away and serves the next.
++#[test]
++fn a_dead_asker_is_cleared_away() {
++    let a = Area::new();
++    let (mut dead, live, owner) = (Proc::new(), Proc::new(), Proc::new());
++    plant(a, 3, dead.1, true);
++    plant(a, 9, live.1, true);
++    dead.kill();
++    a.head.word.store(owner.1 | WAIT, SeqCst);
++    a.q().release(owner.1);
++    assert_eq!(a.head.reserved.load(SeqCst), 10, "slot 9, the live one");
++    assert_eq!(a.head.claimed.load(SeqCst), 1 << 9);
++    assert_eq!(a.slots[3].id.load(SeqCst), 0, "the dead waiter's slot is free again");
++}
++
++/// The lock is reserved for a waiter that dies, or is stopped, before it can
++/// take it. It owns nothing, so the others go on after their patience.
++#[test]
++fn a_waiter_that_never_comes_blocks_nobody() {
++    bounded("a waiter that never comes blocks nobody", || {
++        for die in [true, false] {
++            let a = Area::new();
++            let (mut gone, owner, other) = (Proc::new(), Proc::new(), Proc::new());
++            plant(a, 5, gone.1, true);
++            if !die {
++                unsafe { libc::kill(gone.0.id() as i32, libc::SIGSTOP) };
++            }
++            a.head.word.store(owner.1 | WAIT, SeqCst);
++            a.q().release(owner.1);
++            assert_eq!(a.head.reserved.load(SeqCst), 6);
++            if die {
++                gone.kill();
++            }
++            for round in 0..100 {
++                let t = Instant::now();
++                a.q().acquire(other.1);
++                assert!(t.elapsed() < Duration::from_secs(2));
++                assert_eq!(a.head.reserved.load(SeqCst), 0);
++                assert_eq!(a.head.asked.load(SeqCst), 0, "it must ask again (round {round})");
++                a.q().release(other.1);
++            }
++            assert!(!owner_dead(other.1));
++        }
++    });
++}
++
++/// The word names an owner that died, with a queue behind it: taken over, and
++/// the queue goes on.
++#[test]
++fn a_dead_owner_with_waiters_queued() {
++    bounded("a dead owner with waiters queued", || {
++        let a = Area::new();
++        let mut dead = Proc::new();
++        a.q().acquire(dead.1);
++        let ps: Vec<Proc> = (0..3).map(|_| Proc::new()).collect();
++        let done = AtomicUsize::new(0);
++        std::thread::scope(|s| {
++            for p in &ps {
++                s.spawn(|| {
++                    a.q().acquire(p.1);
++                    done.fetch_add(1, SeqCst);
++                    a.q().release(p.1);
++                });
++            }
++            std::thread::sleep(Duration::from_millis(30));
++            assert_eq!(done.load(SeqCst), 0, "a live owner keeps it");
++            assert_eq!(a.word() & ID_MASK, dead.1);
++            dead.kill();
++        });
++        assert_eq!(done.load(SeqCst), 3);
++        a.assert_empty();
++    });
++}
++
++/// A claimant that died between its slot and its bit leaves a slot nobody
++/// picks. When the table is full, the next claimant takes it over.
++#[test]
++fn a_half_made_claim_is_taken_over_when_the_table_is_full() {
++    let a = Area::new();
++    let (mut dead, live, me) = (Proc::new(), Proc::new(), Proc::new());
++    for i in 0..SLOTS {
++        plant(a, i, live.1, false);
++    }
++    a.slots[40].id.store(dead.1, SeqCst);
++    a.head.claimed.fetch_and(!(1 << 40), SeqCst);
++    assert_eq!(a.q().claim(me.1), None, "its owner is alive, so it may still set its bit");
++    dead.kill();
++    assert_eq!(a.q().claim(me.1), Some(40));
++    assert_eq!(a.head.claimed.load(SeqCst), u64::MAX);
++}
++
++/// Every field of the queue is advice: garbage in it must not break anything.
++#[test]
++fn garbage_in_the_queue_is_harmless() {
++    bounded("garbage in the queue is harmless", || {
++        let a = Area::new();
++        let ps: Vec<Proc> = (0..3).map(|_| Proc::new()).collect();
++        a.head.claimed.store(0xdead_beef_0bad_cafe, SeqCst);
++        a.head.asked.store(0x1234_5678_9abc_def0, SeqCst);
++        a.head.reserved.store(u64::MAX, SeqCst);
++        a.head.cursor.store(u64::MAX - 3, SeqCst);
++        a.head.turns.store(u64::MAX, SeqCst);
++        for (i, s) in a.slots.iter().enumerate() {
++            s.id.store((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15), SeqCst);
++            s.seq.store(u64::MAX - i as u64, SeqCst);
++        }
++        let inside = AtomicUsize::new(0);
++        std::thread::scope(|s| {
++            for p in &ps {
++                let inside = &inside;
++                s.spawn(move || {
++                    for _ in 0..500 {
++                        a.q().acquire(p.1);
++                        assert_eq!(inside.fetch_add(1, SeqCst), 0);
++                        inside.fetch_sub(1, SeqCst);
++                        a.q().release(p.1);
++                    }
++                });
++            }
++        });
++        assert_eq!(a.word(), 0);
++    });
++}
++
++#[test]
++fn release_leaves_another_owners_word_alone() {
++    let a = Area::new();
++    let (x, y) = (Proc::new(), Proc::new());
++    for w in [y.1, y.1 | WAIT] {
++        a.head.word.store(w, SeqCst);
++        a.q().release(x.1);
++        assert_eq!(a.word(), w);
++    }
++}
++
++/// A poke between the waiter's last look and its sleep is not lost: the sleep
++/// value is stale.
++#[test]
++fn a_poke_changes_what_the_waiter_sleeps_on() {
++    let a = Area::new();
++    let q = a.q();
++    for seen in [0u64, 1, 6, 7, u64::MAX] {
++        a.slots[2].seq.store(seen, SeqCst);
++        q.poke(2);
++        let now = a.slots[2].seq.load(SeqCst);
++        assert_eq!(now & 1, 0);
++        assert_ne!(now | 1, seen | 1, "seq {seen}");
++    }
++}
+diff --git a/crates/mpedb-core/src/shm.rs b/crates/mpedb-core/src/shm.rs
+index 5e7b2c1..4e3dbac 100644
+--- a/crates/mpedb-core/src/shm.rs
++++ b/crates/mpedb-core/src/shm.rs
+@@ -212,6 +212,19 @@ const LA_WRITER_DIRTY: usize = 64; // AtomicU32
+ const LA_WLOCK_PROTO: usize = 128; // u32, init-frozen
+ #[cfg(target_os = "macos")]
+ const LA_WLOCK_WORD: usize = 136; // AtomicU64: 0 free, else the owner (word_lock)
++// The advisory queue behind the word (WLOCK2, `crate::os::word_queue`):
++// `Head` is the word and the five u64 after it (136..184, still in the
++// ex-mutex region), the slots lie in the lock page's free tail. Zeroed at
++// format, zero is the empty queue, and a build that does not know them leaves
++// them alone.
++#[cfg(target_os = "macos")]
++const LA_WLOCK_SLOTS: usize = 512; // [word_queue::Slot; 64], 16 bytes each
++#[cfg(target_os = "macos")]
++const _: () = assert!(
++    LA_WLOCK_WORD + std::mem::size_of::<crate::os::word_queue::Head>() <= 192
++        && LA_WLOCK_SLOTS + std::mem::size_of::<[crate::os::word_queue::Slot; crate::os::word_queue::SLOTS]>()
++            <= PAGE_SIZE
++);
+ /// `LA_WLOCK_PROTO` of a file whose writers use the lock word ("WLK1").
+ #[cfg(target_os = "macos")]
+ const WLOCK_PROTO_WORD: u32 = u32::from_le_bytes(*b"WLK1");
+diff --git a/crates/mpedb-core/src/shm/pages.rs b/crates/mpedb-core/src/shm/pages.rs
+index 2bda2d6..2c2624e 100644
+--- a/crates/mpedb-core/src/shm/pages.rs
++++ b/crates/mpedb-core/src/shm/pages.rs
+@@ -571,15 +571,28 @@ impl Shm {
+     pub fn writer_lock(&self) -> Result<bool> {
+         #[cfg(target_os = "macos")]
+         if self.wlock_word {
+-            self.wl.lock_word(self.wlock_word_atomic())?; // on Err nothing is held
++            self.wl.lock_word(self.wlock_queue())?; // on Err nothing is held
+             return self.post_acquire();
+         }
+         self.wl.lock()?; // on Err both levels are already released
+         self.post_acquire()
+     }
+ 
+-    /// macOS, WLOCK1: the lock word (0 free, else its owner).
++    /// macOS, WLOCK2: the lock word with the queue behind it.
+     #[cfg(target_os = "macos")]
++    pub(super) fn wlock_queue(&self) -> crate::os::word_queue::Queue<'_> {
++        // Both are made of atomics only, 8-aligned, inside the lock page
++        // (asserted at their offsets), and every bit pattern is valid.
++        unsafe {
++            crate::os::word_queue::Queue {
++                head: &*self.at(Self::lock_area_off(LA_WLOCK_WORD)).cast(),
++                slots: &*self.at(Self::lock_area_off(LA_WLOCK_SLOTS)).cast(),
++            }
++        }
++    }
++
++    /// macOS, WLOCK1: the lock word (0 free, else its owner).
++    #[cfg(all(test, target_os = "macos"))]
+     pub(super) fn wlock_word_atomic(&self) -> &AtomicU64 {
+         self.atomic_u64(Self::lock_area_off(LA_WLOCK_WORD))
+     }
+@@ -603,7 +616,7 @@ impl Shm {
+     fn release_exclusion(&self) {
+         #[cfg(target_os = "macos")]
+         if self.wlock_word {
+-            self.wl.unlock_word(self.wlock_word_atomic());
++            self.wl.unlock_word(self.wlock_queue());
+             return;
+         }
+         self.wl.release_exclusion();
+@@ -674,7 +687,7 @@ impl Shm {
+     pub fn try_writer_lock(&self) -> Result<Option<bool>> {
+         #[cfg(target_os = "macos")]
+         let got = if self.wlock_word {
+-            self.wl.trylock_word(self.wlock_word_atomic())?
++            self.wl.trylock_word(self.wlock_queue())?
+         } else {
+             self.wl.trylock()?
+         };
+diff --git a/crates/mpedb-core/src/shm/tests.rs b/crates/mpedb-core/src/shm/tests.rs
+index 3bf8d11..7a5db15 100644
+--- a/crates/mpedb-core/src/shm/tests.rs
++++ b/crates/mpedb-core/src/shm/tests.rs
+@@ -310,6 +310,7 @@
+     mod wlock1 {
+         use super::*;
+         use crate::os::word_lock::{self, encode, ProcState, WAIT};
++        use crate::os::word_queue::tests::bounded;
+         use std::os::unix::io::AsRawFd;
+         use std::process::{Child, Command, Stdio};
+         use std::time::{Duration, Instant};
+@@ -393,31 +394,57 @@
+ 
+         #[test]
+         fn a_dead_owner_is_taken_over_and_dirty_decides_recovery() {
+-            let (shm, p) = open_test("wl1-dead");
+-            for (dirty, want) in [(1u32, true), (0, false)] {
++            bounded("a dead owner is taken over and dirty decides recovery", || {
++                let (shm, p) = open_test("wl1-dead");
++                for (dirty, want) in [(1u32, true), (0, false)] {
++                    let (mut c, id) = sleeper();
++                    shm.wlock_word_atomic().store(id, Ordering::SeqCst);
++                    shm.writer_dirty().store(dirty, Ordering::SeqCst);
++                    assert_eq!(shm.try_writer_lock().unwrap(), None, "alive: busy");
++                    c.kill().unwrap();
++                    c.wait().unwrap();
++                    let t = Instant::now();
++                    assert_eq!(shm.writer_lock().unwrap(), want, "DIRTY={dirty}");
++                    assert!(t.elapsed() < Duration::from_secs(2));
++                    assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst) & !WAIT, word_lock::my_id().unwrap());
++                    assert_eq!(shm.writer_dirty().load(Ordering::SeqCst), 1);
++                    shm.writer_unlock();
++                    assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0);
++                }
++                // POISON stays fail-closed on this path too
+                 let (mut c, id) = sleeper();
+-                shm.wlock_word_atomic().store(id, Ordering::SeqCst);
+-                shm.writer_dirty().store(dirty, Ordering::SeqCst);
+-                assert_eq!(shm.try_writer_lock().unwrap(), None, "alive: busy");
+                 c.kill().unwrap();
+                 c.wait().unwrap();
+-                let t = Instant::now();
+-                assert_eq!(shm.writer_lock().unwrap(), want, "DIRTY={dirty}");
+-                assert!(t.elapsed() < Duration::from_secs(2));
+-                assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst) & !WAIT, word_lock::my_id().unwrap());
+-                assert_eq!(shm.writer_dirty().load(Ordering::SeqCst), 1);
+-                shm.writer_unlock();
+-                assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0);
+-            }
+-            // POISON stays fail-closed on this path too
++                shm.wlock_word_atomic().store(id, Ordering::SeqCst);
++                shm.writer_dirty().store(2, Ordering::SeqCst);
++                assert!(shm.writer_lock().is_err());
++                assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0, "refused, and released");
++                shm.writer_dirty().store(0, Ordering::SeqCst);
++                drop(shm);
++                let _ = std::fs::remove_file(&p);
++            });
++        }
++
++        /// WLOCK2: a trylock looks once, so it does not hold back for a
++        /// reservation. It clears it, and its release reserves the lock for
++        /// the waiter again.
++        #[test]
++        fn a_trylock_settles_the_reservation() {
++            let (shm, p) = open_test("wl2-try");
+             let (mut c, id) = sleeper();
++            let q = shm.wlock_queue();
++            q.slots[8].id.store(id, Ordering::SeqCst);
++            q.head.claimed.store(1 << 8, Ordering::SeqCst);
++            q.head.asked.store(1 << 8, Ordering::SeqCst);
++            q.head.reserved.store(9, Ordering::SeqCst);
++            assert_eq!(shm.try_writer_lock().unwrap(), Some(false));
++            assert_eq!(q.head.reserved.load(Ordering::SeqCst), 0);
++            assert_eq!(q.head.asked.load(Ordering::SeqCst), 1 << 8, "the waiter keeps its place");
++            shm.writer_unlock();
++            assert_eq!(q.head.reserved.load(Ordering::SeqCst), 9);
++            assert_eq!(q.head.word.load(Ordering::SeqCst), 0);
+             c.kill().unwrap();
+             c.wait().unwrap();
+-            shm.wlock_word_atomic().store(id, Ordering::SeqCst);
+-            shm.writer_dirty().store(2, Ordering::SeqCst);
+-            assert!(shm.writer_lock().is_err());
+-            assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0, "refused, and released");
+-            shm.writer_dirty().store(0, Ordering::SeqCst);
+             drop(shm);
+             let _ = std::fs::remove_file(&p);
+         }
+@@ -451,14 +478,16 @@
+         /// left by an image of this pid that called exec with a write open.
+         #[test]
+         fn our_own_stale_word_is_taken_with_recovery() {
+-            let (shm, p) = open_test("wl1-self");
+-            shm.wlock_word_atomic().store(word_lock::my_id().unwrap() | WAIT, Ordering::SeqCst);
+-            shm.writer_dirty().store(1, Ordering::SeqCst);
+-            assert!(shm.writer_lock().unwrap(), "recovered");
+-            shm.writer_unlock();
+-            assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0);
+-            drop(shm);
+-            let _ = std::fs::remove_file(&p);
++            bounded("our own stale word is taken with recovery", || {
++                let (shm, p) = open_test("wl1-self");
++                shm.wlock_word_atomic().store(word_lock::my_id().unwrap() | WAIT, Ordering::SeqCst);
++                shm.writer_dirty().store(1, Ordering::SeqCst);
++                assert!(shm.writer_lock().unwrap(), "recovered");
++                shm.writer_unlock();
++                assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0);
++                drop(shm);
++                let _ = std::fs::remove_file(&p);
++            });
+         }
+ 
+         /// Two paths to one database in one process (a symlink: two
+@@ -492,35 +521,37 @@
+         /// one of them at a time.
+         #[test]
+         fn threads_of_one_process_exclude_each_other() {
+-            let (shm, p) = open_test("wl1-threads");
+-            let shm = std::sync::Arc::new(shm);
+-            let inside = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+-            let ts: Vec<_> = (0..4)
+-                .map(|_| {
+-                    let (shm, inside) = (shm.clone(), inside.clone());
+-                    std::thread::spawn(move || {
+-                        for i in 0..500 {
+-                            let got = if i % 2 == 0 {
+-                                shm.writer_lock().unwrap();
+-                                true
+-                            } else {
+-                                shm.try_writer_lock().unwrap().is_some()
+-                            };
+-                            if got {
+-                                assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0);
+-                                inside.fetch_sub(1, Ordering::SeqCst);
+-                                shm.writer_unlock();
++            bounded("threads of one process exclude each other", || {
++                let (shm, p) = open_test("wl1-threads");
++                let shm = std::sync::Arc::new(shm);
++                let inside = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
++                let ts: Vec<_> = (0..4)
++                    .map(|_| {
++                        let (shm, inside) = (shm.clone(), inside.clone());
++                        std::thread::spawn(move || {
++                            for i in 0..500 {
++                                let got = if i % 2 == 0 {
++                                    shm.writer_lock().unwrap();
++                                    true
++                                } else {
++                                    shm.try_writer_lock().unwrap().is_some()
++                                };
++                                if got {
++                                    assert_eq!(inside.fetch_add(1, Ordering::SeqCst), 0);
++                                    inside.fetch_sub(1, Ordering::SeqCst);
++                                    shm.writer_unlock();
++                                }
+                             }
+-                        }
++                        })
+                     })
+-                })
+-                .collect();
+-            for t in ts {
+-                t.join().unwrap();
+-            }
+-            assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0);
+-            drop(shm);
+-            let _ = std::fs::remove_file(&p);
++                    .collect();
++                for t in ts {
++                    t.join().unwrap();
++                }
++                assert_eq!(shm.wlock_word_atomic().load(Ordering::SeqCst), 0);
++                drop(shm);
++                let _ = std::fs::remove_file(&p);
++            });
+         }
+     }
+ 
+diff --git a/crates/mpedb-core/tests/wlock_kill.rs b/crates/mpedb-core/tests/wlock_kill.rs
+index bf873e0..3339c6c 100644
+--- a/crates/mpedb-core/tests/wlock_kill.rs
++++ b/crates/mpedb-core/tests/wlock_kill.rs
+@@ -26,7 +26,7 @@ use mpedb_core::engine::Engine;
+ use mpedb_types::{Config, Value};
+ use std::io::{BufRead, BufReader};
+ use std::path::{Path, PathBuf};
+-use std::process::{Child, Command, Stdio};
++use std::process::{Child, Command, ExitStatus, Stdio};
+ use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+@@ -93,10 +93,47 @@ fn env_u64(name: &str, default: u64) -> u64 {
+     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+ }
+ 
+-/// A child writer, and a thread that forwards its report lines.
++/// A child writer, and a thread that forwards its report lines. Dropping it
++/// kills the child, so a test that fails leaves no writer behind, not even one
++/// it has stopped.
+ struct Writer {
+     child: Child,
+-    reader: std::thread::JoinHandle<()>,
++    reader: Option<std::thread::JoinHandle<()>>,
++}
++
++impl Writer {
++    /// Wait for the child to end by itself, and for its last report.
++    fn finish(&mut self) -> ExitStatus {
++        let status = self.child.wait().unwrap();
++        if let Some(r) = self.reader.take() {
++            let _ = r.join();
++        }
++        status
++    }
++}
++
++impl Drop for Writer {
++    fn drop(&mut self) {
++        let _ = self.child.kill();
++        let _ = self.child.wait();
++        if let Some(r) = self.reader.take() {
++            let _ = r.join();
++        }
++    }
++}
++
++/// Fail instead of waiting for ever. The body has its own thread; if that
++/// hangs, its writers end when this process does (see `wk_child_writer`).
++fn bounded(secs: u64, body: impl FnOnce() + Send + 'static) {
++    let (tx, rx) = std::sync::mpsc::channel();
++    let t = std::thread::spawn(move || {
++        body();
++        let _ = tx.send(());
++    });
++    match rx.recv_timeout(Duration::from_secs(secs)) {
++        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("still waiting after {secs} s: nobody gets the lock"),
++        _ => t.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
++    }
+ }
+ 
+ fn spawn(path: &Path, recovered: &Arc<AtomicU64>, commits: &Arc<AtomicU64>) -> Writer {
+@@ -119,14 +156,27 @@ fn spawn(path: &Path, recovered: &Arc<AtomicU64>, commits: &Arc<AtomicU64>) -> W
+             }
+         }
+     });
+-    Writer { child, reader }
++    Writer { child, reader: Some(reader) }
+ }
+ 
+ #[test]
+ fn writers_killed_while_holding_the_lock_lose_and_duplicate_nothing() {
++    bounded(env_u64("WLOCK_KILL_SECS", 4) + 60, || soak(true));
++}
++
++/// The same, but every other kill goes to any writer, whatever it is doing:
++/// mostly one that waits, asleep, awake and asking, or with the free lock
++/// reserved for it (WLOCK2).
++#[test]
++fn writers_killed_anywhere_lose_and_duplicate_nothing() {
++    bounded(env_u64("WLOCK_KILL_SECS", 4) + 60, || soak(false));
++}
++
++fn soak(holders_only: bool) {
+     let secs = env_u64("WLOCK_KILL_SECS", 4);
+     let writers = env_u64("WLOCK_KILL_WRITERS", 4) as usize;
+-    let path = mpedb_testkit::scratch_base().join(format!("mpedb-wk-{}.mpedb", std::process::id()));
++    let tag = if holders_only { "hold" } else { "any" };
++    let path = mpedb_testkit::scratch_base().join(format!("mpedb-wk-{tag}-{}.mpedb", std::process::id()));
+     let _ = std::fs::remove_file(&path);
+     let eng = open(&path);
+     {
+@@ -151,15 +201,17 @@ fn writers_killed_while_holding_the_lock_lose_and_duplicate_nothing() {
+         std::thread::sleep(Duration::from_millis(5 + next() % 20));
+         let bytes = std::fs::read(holder_path(&path)).unwrap();
+         let pid = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as u32;
+-        let Some(i) = live.iter().position(|w| w.child.id() == pid) else {
++        let any = !holders_only && kills.is_multiple_of(2);
++        let at = if any { Some(next() as usize % live.len()) } else { live.iter().position(|w| w.child.id() == pid) };
++        let Some(i) = at else {
+             missed += 1;
+             continue;
+         };
++        let pid = live[i].child.id();
+         let mut w = live.swap_remove(i);
+         let before = counter(&eng);
+         w.child.kill().unwrap();
+-        let _ = w.child.wait();
+-        let _ = w.reader.join();
++        w.finish();
+         kills += 1;
+         live.push(spawn(&path, &recovered, &commits));
+         // no wedge: some writer commits again after this kill
+@@ -174,10 +226,9 @@ fn writers_killed_while_holding_the_lock_lose_and_duplicate_nothing() {
+     }
+     // stop the rest cleanly: the children stop at the stop file
+     std::fs::write(path.with_extension("stop"), b"").unwrap();
+-    for w in live {
+-        let out = w.child.wait_with_output().unwrap();
+-        let _ = w.reader.join();
+-        assert!(out.status.success(), "a writer failed: {out:?}");
++    for mut w in live {
++        let status = w.finish();
++        assert!(status.success(), "a writer failed: {status:?}");
+     }
+     let v = counter(&eng);
+     let r = eng.begin_read().unwrap();
+@@ -191,7 +242,7 @@ fn writers_killed_while_holding_the_lock_lose_and_duplicate_nothing() {
+     let w = eng.begin_write().unwrap();
+     w.abort();
+     eprintln!(
+-        "wlock_kill: writers={writers} secs={secs} commits={v} kills={kills} \
++        "wlock_kill ({tag}): writers={writers} secs={secs} commits={v} kills={kills} \
+          (aimed at a pid no longer holding: {missed}) takeovers-with-recovery={}",
+         recovered.load(Ordering::Relaxed)
+     );
+@@ -203,6 +254,68 @@ fn writers_killed_while_holding_the_lock_lose_and_duplicate_nothing() {
+     let _ = std::fs::remove_file(&path);
+ }
+ 
++/// A writer that is stopped (SIGSTOP, a debugger) while it WAITS holds nothing,
++/// so the others must go on. They would not if a release could make a waiter
++/// the owner: the lock would stay with the stopped process (WLOCK2). `flock`
++/// does that: with `MPEDB_WLOCK_FLOCK=1` this fails, so it is skipped there.
++#[cfg(target_os = "macos")]
++#[test]
++fn a_stopped_waiter_blocks_nobody() {
++    if std::env::var_os("MPEDB_WLOCK_FLOCK").is_some() {
++        return;
++    }
++    bounded(120, stopped_waiters);
++}
++
++#[cfg(target_os = "macos")]
++fn stopped_waiters() {
++    let path = mpedb_testkit::scratch_base().join(format!("mpedb-wk-stop-{}.mpedb", std::process::id()));
++    let _ = std::fs::remove_file(&path);
++    let eng = open(&path);
++    {
++        let mut w = eng.begin_write().unwrap();
++        w.insert_row(0, &[Value::Int(0), Value::Int(0)]).unwrap();
++        w.commit().unwrap();
++    }
++    std::fs::write(holder_path(&path), 0u64.to_le_bytes()).unwrap();
++    let (recovered, commits) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
++    let live: Vec<Writer> = (0..4).map(|_| spawn(&path, &recovered, &commits)).collect();
++    let t = Instant::now();
++    while counter(&eng) < 20 {
++        assert!(t.elapsed() < Duration::from_secs(20), "the writers never started");
++        std::thread::sleep(Duration::from_millis(2));
++    }
++    for round in 0..40 {
++        let victim = live[round % live.len()].child.id() as libc::pid_t;
++        // Hold the lock, so that every child comes to wait, and has slept and
++        // asked by the time it is stopped.
++        let w = eng.begin_write().unwrap();
++        std::thread::sleep(Duration::from_millis(15));
++        assert_eq!(unsafe { libc::kill(victim, libc::SIGSTOP) }, 0);
++        std::thread::sleep(Duration::from_millis(5));
++        w.abort();
++        let (t, from) = (Instant::now(), counter(&eng));
++        while counter(&eng) < from + 10 {
++            assert!(t.elapsed() < Duration::from_secs(10), "a stopped waiter blocks the others (round {round})");
++            std::thread::sleep(Duration::from_millis(1));
++        }
++        assert_eq!(unsafe { libc::kill(victim, libc::SIGCONT) }, 0);
++    }
++    std::fs::write(path.with_extension("stop"), b"").unwrap();
++    for mut w in live {
++        let status = w.finish();
++        assert!(status.success(), "a writer failed: {status:?}");
++    }
++    let r = eng.begin_read().unwrap();
++    assert_eq!(r.row_count(1).unwrap(), counter(&eng) as u64);
++    drop(r);
++    drop(eng);
++    for ext in ["holder", "stop"] {
++        let _ = std::fs::remove_file(path.with_extension(ext));
++    }
++    let _ = std::fs::remove_file(&path);
++}
++
+ /// A writer that execs with its transaction open keeps its pid (and, on
+ /// macOS, its start time), but the image that took the lock is gone. Under
+ /// FLD-2 the CLOEXEC sidecar fd closes and the kernel drops the `flock`; the
+@@ -220,7 +333,7 @@ fn a_writer_that_execs_holding_the_lock_releases_it() {
+         w.commit().unwrap();
+     }
+     std::fs::write(holder_path(&path), 0u64.to_le_bytes()).unwrap();
+-    let mut child = Command::new(std::env::current_exe().unwrap())
++    let child = Command::new(std::env::current_exe().unwrap())
+         .args(["--exact", "--ignored", "--nocapture", "wk_child_execs_holding"])
+         .env(ROLE, "exec")
+         .env(PATH, &path)
+@@ -228,6 +341,7 @@ fn a_writer_that_execs_holding_the_lock_releases_it() {
+         .stderr(Stdio::inherit())
+         .spawn()
+         .unwrap();
++    let mut child = Writer { child, reader: None };
+     // the child writes its pid into the holder file inside the section, then execs
+     let t = Instant::now();
+     while std::fs::read(holder_path(&path)).unwrap()[..8] == [0; 8] {
+@@ -244,14 +358,14 @@ fn a_writer_that_execs_holding_the_lock_releases_it() {
+         assert!(t.elapsed() < Duration::from_secs(10), "the lock of a writer that exec'd was never released");
+         std::thread::sleep(Duration::from_millis(1));
+     };
+-    assert!(child.try_wait().unwrap().is_none(), "the exec'd image is still alive");
++    assert!(child.child.try_wait().unwrap().is_none(), "the exec'd image is still alive");
+     eprintln!("wlock_kill exec: taken over after {:?}, recovered={recovered}", t.elapsed());
+     assert!(recovered, "the exec'd writer died in its section: the next one recovers");
+     let r = eng.begin_read().unwrap();
+     assert!(r.get_by_pk(1, &[Value::Int(1)]).unwrap().is_none(), "the uncommitted row must not survive");
+     drop(r);
+-    child.kill().unwrap();
+-    let _ = child.wait();
++    child.child.kill().unwrap();
++    child.finish();
+     drop(eng);
+     let _ = std::fs::remove_file(holder_path(&path));
+     let _ = std::fs::remove_file(&path);
+@@ -295,7 +409,14 @@ fn wk_child_writer() {
+     let me = std::process::id();
+     let mut rng = u64::from(me).wrapping_mul(0x2545_f491_4f6c_dd1d) | 1;
+     let mut n = 0u64;
++    // a parent that was itself killed cannot end its writers
++    #[cfg(unix)]
++    let parent = std::os::unix::process::parent_id();
+     while !stop.exists() {
++        #[cfg(unix)]
++        if std::os::unix::process::parent_id() != parent {
++            return;
++        }
+         let mut w = eng.begin_write().unwrap();
+         if w.recovered {
+             println!("WK recovered");
+-- 
+wlock2

@@ -8,6 +8,9 @@ Patches against mpedb at `MPEDB_COMMIT` (`70543d176049`):
   per transaction. The design, the model, the proofs and the numbers are in
   [docs/WLOCK1.md](../docs/WLOCK1.md); [the 0006 section](#0006-the-writer-lock-word-macos) below
   is the summary.
+- `0007` (WLOCK2): on macOS, writers that wait for that word queue up behind it, against 0006's p99 at
+  many writers. Goes on top of 0006. **Its effect is not measured yet.** See
+  [docs/WLOCK2.md](../docs/WLOCK2.md).
 
 **Licence.** These patches are changes to mpedb and are under mpedb's licence
 (`LicenseRef-mpedb-1.0`, copied here as [`LICENSE`](LICENSE)). They are not covered by anything else in
@@ -21,8 +24,9 @@ this repository. They are kept here and have not been sent upstream.
 | `0004-btree-key-only-probes.patch` | page search probes check the key only; the match is decoded whole | `btree.rs`, `btree/tests.rs` |
 | `0005-sp-trace-once.patch` | `SP_TRACE` is read once per process, not with `getenv` on every root lookup | `engine/write.rs`, `engine/write/savepoint.rs` |
 | `0006-macos-writer-lock-word.patch` | macOS: the writer lock is a CAS on a word in the lock area, with `__ulock_wait` and a dead-owner takeover; `flock` stays as the fallback | `os.rs`, `shm.rs`, `shm/open.rs`, `shm/pages.rs`, `shm/tests.rs`, `tests/wlock_kill.rs` |
+| `0007-macos-writer-lock-queue.patch` | macOS: an advisory queue behind the lock word; a release reserves the lock for the next waiter that asks (needs 0006) | `os.rs`, `os/word_queue.rs`, `os/word_queue/tests.rs`, `shm.rs`, `shm/pages.rs`, `shm/tests.rs`, `tests/wlock_kill.rs` |
 
-Every patch applies to `MPEDB_COMMIT` on its own (0006 too), and `series` lists them in an order in which they
+Every patch applies to `MPEDB_COMMIT` on its own (0006 too, but not 0007, which needs 0006), and `series` lists them in an order in which they
 also apply one after the other (for 0001-0005 any order works: no two of them touch the same lines
 or each other's context; 0006 was made on top of the other five and goes last). `apply.sh` applies them to `upstream/`:
 

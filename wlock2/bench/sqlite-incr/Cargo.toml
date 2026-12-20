@@ -1,0 +1,14 @@
+[package]
+name = "sqlite-incr"
+version = "0.1.0"
+edition = "2021"
+description = "WLOCK2: the SQLite control for `mpedb stress --mode incr`, with every latency written out"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+# the same SQLite as mpedb-bench's control group (bundled 3.45.0)
+rusqlite = { version = "0.31", features = ["bundled"] }
+
+[profile.release]
+lto = "thin"

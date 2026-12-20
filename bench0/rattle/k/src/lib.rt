@@ -1,0 +1,522 @@
+//! BENCH0 kernels: faithful, UNPROVED translations of three mpedb hot or warm kernels, for timing
+//! only. Not proved, so (as rattle-build says) this code checks no index and no overflow at run
+//! time: every bound that mpedb checks is checked here by hand, the same way, so that both sides
+//! do the same work.
+//!
+//! mpedb at 70543d176049:
+//! - keycode: `mpedb-types/src/keycode.rs:37-87` (`encode_value` for Int, `encode_bytes`)
+//! - WAL:     `mpedb-core/src/shm.rs:803-950` (`append_wal_page_img`, `encode_wal_record_into`,
+//!            `decode_wal_record` without the xxh3 checksum, which stays in Rust)
+//! - B+tree:  `mpedb-core/src/btree.rs:56-445` (`check_node`, `cell_bytes`, `leaf_cell`,
+//!            `branch_cell`, `key_at`, `search`, `used_span`)
+
+pub const PAGE_SIZE: usize = 4096;
+
+// ---------------------------------------------------------------- boundary cost
+
+/// An empty call.
+#[unsafe(no_mangle)]
+pub extern "C" fn b0_noop() {}
+
+/// Two words in, one out.
+#[unsafe(no_mangle)]
+pub extern "C" fn b0_xor(a: u64, b: u64) -> u64 {
+    a ^ b
+}
+
+/// A slice in (two C words), its length out.
+#[unsafe(no_mangle)]
+pub extern "C" fn b0_len(s: &[u8]) -> usize {
+    s.len()
+}
+
+// ---------------------------------------------------------------- keycode
+
+/// `encode_value(Value::Int(x))`: tag 0x01, then the sign-flipped big-endian image. Writes 9 bytes
+/// to the front of `out` and returns 9, or 0 if `out` is shorter than 9.
+#[unsafe(no_mangle)]
+pub extern "C" fn kc_encode_int(x: i64, out: &mut [u8]) -> usize {
+    if out.len() < 9 {
+        return 0;
+    }
+    let u = (x as u64) ^ 0x8000_0000_0000_0000;
+    out[0] = 1;
+    out[1] = (u >> 56) as u8;
+    out[2] = (u >> 48) as u8;
+    out[3] = (u >> 40) as u8;
+    out[4] = (u >> 32) as u8;
+    out[5] = (u >> 24) as u8;
+    out[6] = (u >> 16) as u8;
+    out[7] = (u >> 8) as u8;
+    out[8] = u as u8;
+    9
+}
+
+/// `encode_value(Value::Text(s))` / `Value::Blob(b)`: tag 0x01, the bytes with each 0x00 followed by
+/// 0xff, then a 0x00 terminator. Returns the length written, or 0 if `out` has less than
+/// `2 * src.len() + 2` bytes (the worst case).
+#[unsafe(no_mangle)]
+pub extern "C" fn kc_encode_bytes(src: &[u8], out: &mut [u8]) -> usize {
+    let n = src.len();
+    if n > (usize::MAX - 2) / 2 || out.len() < 2 * n + 2 {
+        return 0;
+    }
+    out[0] = 1;
+    let mut o = 1;
+    let mut i = 0;
+    while i < n {
+        let b = src[i];
+        out[o] = b;
+        o += 1;
+        if b == 0 {
+            out[o] = 0xff;
+            o += 1;
+        }
+        i += 1;
+    }
+    out[o] = 0;
+    o + 1
+}
+
+/// Batch form of `kc_encode_int`: `xs.len()` keys back to back, 9 bytes each. Returns the bytes
+/// written, or 0 if `out` is too short.
+#[unsafe(no_mangle)]
+pub extern "C" fn kc_encode_ints(xs: &[i64], out: &mut [u8]) -> usize {
+    let n = xs.len();
+    if n > usize::MAX / 9 || out.len() < 9 * n {
+        return 0;
+    }
+    let mut i = 0;
+    let mut o = 0;
+    while i < n {
+        let u = (xs[i] as u64) ^ 0x8000_0000_0000_0000;
+        out[o] = 1;
+        out[o + 1] = (u >> 56) as u8;
+        out[o + 2] = (u >> 48) as u8;
+        out[o + 3] = (u >> 40) as u8;
+        out[o + 4] = (u >> 32) as u8;
+        out[o + 5] = (u >> 24) as u8;
+        out[o + 6] = (u >> 16) as u8;
+        out[o + 7] = (u >> 8) as u8;
+        out[o + 8] = u as u8;
+        o += 9;
+        i += 1;
+    }
+    o
+}
+
+// ---------------------------------------------------------------- little-endian helpers
+
+fn rd16(b: &[u8], o: usize) -> usize {
+    (b[o] as usize) | ((b[o + 1] as usize) << 8)
+}
+
+fn rd32(b: &[u8], o: usize) -> u64 {
+    (b[o] as u64) | ((b[o + 1] as u64) << 8) | ((b[o + 2] as u64) << 16) | ((b[o + 3] as u64) << 24)
+}
+
+fn rd64(b: &[u8], o: usize) -> u64 {
+    rd32(b, o) | (rd32(b, o + 4) << 32)
+}
+
+fn wr16(b: &mut [u8], o: usize, v: usize) {
+    b[o] = v as u8;
+    b[o + 1] = (v >> 8) as u8;
+}
+
+fn wr32(b: &mut [u8], o: usize, v: u64) {
+    b[o] = v as u8;
+    b[o + 1] = (v >> 8) as u8;
+    b[o + 2] = (v >> 16) as u8;
+    b[o + 3] = (v >> 24) as u8;
+}
+
+fn wr64(b: &mut [u8], o: usize, v: u64) {
+    wr32(b, o, v);
+    wr32(b, o + 4, v >> 32);
+}
+
+// ---------------------------------------------------------------- B+tree node format
+
+const HDR: usize = 16;
+const KIND_BRANCH: u8 = 1;
+const KIND_LEAF: u8 = 2;
+const KIND_OVERFLOW: u8 = 3;
+
+/// `check_node`: true if the header is sane (or the page is an overflow page).
+fn check_node(p: &[u8]) -> bool {
+    let k = p[0];
+    if k == KIND_OVERFLOW {
+        return true;
+    }
+    if k != KIND_LEAF && k != KIND_BRANCH {
+        return false;
+    }
+    let n = rd16(p, 2);
+    let cs = rd16(p, 4);
+    if n > (PAGE_SIZE - HDR) / 2 || cs < HDR || cs > PAGE_SIZE || HDR + n * 2 > cs {
+        return false;
+    }
+    true
+}
+
+/// `cell_bytes`: the offset of cell `i`, or PAGE_SIZE if it is out of range (Corrupt).
+fn cell_off(p: &[u8], i: usize) -> usize {
+    let off = rd16(p, HDR + i * 2);
+    if off < HDR || off >= PAGE_SIZE {
+        return PAGE_SIZE;
+    }
+    off
+}
+
+/// The key of leaf cell `i` as (offset, length), after `leaf_cell`'s full validation of the value
+/// part. Returns length `usize::MAX` for Corrupt.
+fn leaf_key(p: &[u8], i: usize) -> (usize, usize) {
+    let bad = (0, usize::MAX);
+    let off = cell_off(p, i);
+    if off == PAGE_SIZE {
+        return bad;
+    }
+    let clen = p.len() - off;
+    if clen < 3 {
+        return bad;
+    }
+    let klen = rd16(p, off);
+    let vkind = p[off + 2];
+    if 3 + klen > clen {
+        return bad;
+    }
+    let rest = off + 3 + klen;
+    let rlen = p.len() - rest;
+    if vkind == 0 {
+        if rlen < 2 {
+            return bad;
+        }
+        let vlen = rd16(p, rest);
+        if 2 + vlen > rlen {
+            return bad;
+        }
+    } else if vkind == 1 {
+        if rlen < 12 {
+            return bad;
+        }
+    } else if vkind == 4 {
+        if rlen < 24 {
+            return bad;
+        }
+        if rd64(p, rest + 16) == 0 {
+            return bad;
+        }
+    } else if vkind == 2 {
+        if rlen < 20 {
+            return bad;
+        }
+        let start = rd64(p, rest);
+        let total = rd64(p, rest + 8);
+        let npages = rd32(p, rest + 16);
+        if total > u64::MAX - 4095 {
+            return bad;
+        }
+        let expect = (total + 4095) / 4096;
+        if npages != expect || npages == 0 {
+            return bad;
+        }
+        if start > u64::MAX - npages {
+            return bad;
+        }
+    } else {
+        return bad;
+    }
+    (off + 3, klen)
+}
+
+/// The key of branch cell `i` (and that the child pointer fits), or length `usize::MAX`.
+fn branch_key(p: &[u8], i: usize) -> (usize, usize) {
+    let bad = (0, usize::MAX);
+    let off = cell_off(p, i);
+    if off == PAGE_SIZE {
+        return bad;
+    }
+    let clen = p.len() - off;
+    if clen < 2 {
+        return bad;
+    }
+    let klen = rd16(p, off);
+    if 2 + klen + 8 > clen {
+        return bad;
+    }
+    (off + 2, klen)
+}
+
+/// memcmp order of `p[ko..ko+kl]` against `key`: -1, 0 or 1.
+fn cmp_key(p: &[u8], ko: usize, kl: usize, key: &[u8]) -> i32 {
+    let n = if kl < key.len() { kl } else { key.len() };
+    let mut i = 0;
+    while i < n {
+        let a = p[ko + i];
+        let b = key[i];
+        if a < b {
+            return -1;
+        }
+        if a > b {
+            return 1;
+        }
+        i += 1;
+    }
+    if kl < key.len() {
+        -1
+    } else if kl > key.len() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Status of `bt_search` for a corrupt page.
+pub const BT_CORRUPT: i64 = -1_000_000;
+
+/// `check_node` then `search` (btree.rs:433): `i` for an exact match at slot `i`, `-1 - i` when `i`
+/// is the first slot above `key`, `BT_CORRUPT` for a corrupt page. `p` must be one page.
+#[unsafe(no_mangle)]
+pub extern "C" fn bt_search(p: &[u8], key: &[u8]) -> i64 {
+    if p.len() != PAGE_SIZE || !check_node(p) {
+        return BT_CORRUPT;
+    }
+    let leaf = p[0] == KIND_LEAF;
+    let mut lo = 0;
+    let mut hi = rd16(p, 2);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        let (ko, kl) = if leaf { leaf_key(p, mid) } else { branch_key(p, mid) };
+        if kl == usize::MAX {
+            return BT_CORRUPT;
+        }
+        let c = cmp_key(p, ko, kl, key);
+        if c < 0 {
+            lo = mid + 1;
+        } else if c > 0 {
+            hi = mid;
+        } else {
+            return mid as i64;
+        }
+    }
+    -1 - (lo as i64)
+}
+
+/// `used_span` (btree.rs:405), as (prefix_end, suffix_start) packed `prefix_end << 32 | suffix_start`.
+fn used_span(p: &[u8], off: usize) -> (usize, usize) {
+    let k = p[off];
+    if k == KIND_LEAF || k == KIND_BRANCH {
+        let n = rd16(p, off + 2);
+        let cs = rd16(p, off + 4);
+        if n > (PAGE_SIZE - HDR) / 2 || cs < HDR || cs > PAGE_SIZE || HDR + n * 2 > cs {
+            return (PAGE_SIZE, PAGE_SIZE);
+        }
+        return (HDR + n * 2, cs);
+    }
+    if k == KIND_OVERFLOW {
+        let payload = rd16(p, off + 6);
+        let e = if HDR + payload < PAGE_SIZE { HDR + payload } else { PAGE_SIZE };
+        return (e, PAGE_SIZE);
+    }
+    (PAGE_SIZE, PAGE_SIZE)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bt_used_span(p: &[u8]) -> u64 {
+    if p.len() != PAGE_SIZE {
+        return ((PAGE_SIZE as u64) << 32) | (PAGE_SIZE as u64);
+    }
+    let (a, b) = used_span(p, 0);
+    ((a as u64) << 32) | (b as u64)
+}
+
+// ---------------------------------------------------------------- WAL record codec
+
+pub const WAL_MAGIC: u64 = 0x334C_4157;
+const WAL_RECORD_FIXED: usize = 4 + 8 + 4 + 4 + 4 * 8 + 8;
+const WAL_PAGE_ENTRY: usize = 8 + 1 + PAGE_SIZE;
+const WAL_HDR_LEN: usize = 20;
+const WAL_TRAILER_LEN: usize = 40;
+
+/// One decoded page entry: offsets into the record buffer.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WalEntry {
+    pub id: u64,
+    /// 0 FULL (data_off..+4096), 1 SPLIT (prefix at data_off, suffix at suffix_off).
+    pub enc: u64,
+    pub data_off: usize,
+    pub prefix_len: usize,
+    pub suffix_start: usize,
+    pub suffix_off: usize,
+}
+
+/// The record's fixed fields, filled by `wal_parse` when it returns 1.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WalHead {
+    pub txn_id: u64,
+    pub n_pages: u64,
+    pub rec_len: u64,
+    pub catalog_root: u64,
+    pub freelist_root: u64,
+    pub high_water: u64,
+    pub extent_map_root: u64,
+    pub stored_sum: u64,
+}
+
+/// `decode_wal_record` without the checksum: 1 if `buf` starts with a structurally valid record
+/// (then `head` and `out[..n_pages]` are filled, and the caller checks `xxh3(offset ‖
+/// buf[..rec_len-8]) == head.stored_sum`), 0 otherwise. `out` must hold `n_pages` entries, else 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn wal_parse(buf: &[u8], page_count: u64, out: &mut [WalEntry], head: &mut WalHead) -> u32 {
+    let len = buf.len();
+    if len < 20 {
+        return 0;
+    }
+    if rd32(buf, 0) != WAL_MAGIC {
+        return 0;
+    }
+    let txn_id = rd64(buf, 4);
+    let n_pages = rd32(buf, 12) as usize;
+    if (n_pages as u64) > page_count {
+        return 0;
+    }
+    let rec_len = rd32(buf, 16) as usize;
+    if rec_len < WAL_RECORD_FIXED || rec_len > WAL_RECORD_FIXED + n_pages * WAL_PAGE_ENTRY {
+        return 0;
+    }
+    if len < rec_len {
+        return 0;
+    }
+    if n_pages > out.len() {
+        return 0;
+    }
+    let stored_sum = rd64(buf, rec_len - 8);
+    let mut pos = WAL_HDR_LEN;
+    let mut k = 0;
+    while k < n_pages {
+        if pos + 9 > len {
+            return 0;
+        }
+        let id = rd64(buf, pos);
+        if id >= page_count {
+            return 0;
+        }
+        let enc = buf[pos + 8];
+        pos += 9;
+        if enc == 0 {
+            if pos + PAGE_SIZE > len {
+                return 0;
+            }
+            out[k] = WalEntry { id, enc: 0, data_off: pos, prefix_len: PAGE_SIZE, suffix_start: PAGE_SIZE, suffix_off: pos + PAGE_SIZE };
+            pos += PAGE_SIZE;
+        } else if enc == 1 {
+            if pos + 4 > len {
+                return 0;
+            }
+            let prefix_len = rd16(buf, pos);
+            let suffix_start = rd16(buf, pos + 2);
+            pos += 4;
+            if prefix_len > suffix_start || suffix_start > PAGE_SIZE {
+                return 0;
+            }
+            let suffix_len = PAGE_SIZE - suffix_start;
+            if pos + prefix_len > len {
+                return 0;
+            }
+            let data_off = pos;
+            pos += prefix_len;
+            if pos + suffix_len > len {
+                return 0;
+            }
+            out[k] = WalEntry { id, enc: 1, data_off, prefix_len, suffix_start, suffix_off: pos };
+            pos += suffix_len;
+        } else {
+            return 0;
+        }
+        k += 1;
+    }
+    if pos + WAL_TRAILER_LEN != rec_len {
+        return 0;
+    }
+    head.txn_id = txn_id;
+    head.n_pages = n_pages as u64;
+    head.rec_len = rec_len as u64;
+    head.catalog_root = rd64(buf, pos);
+    head.freelist_root = rd64(buf, pos + 8);
+    head.high_water = rd64(buf, pos + 16);
+    head.extent_map_root = rd64(buf, pos + 24);
+    head.stored_sum = stored_sum;
+    1
+}
+
+/// The four trailer roots of a record.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WalRoots {
+    pub catalog_root: u64,
+    pub freelist_root: u64,
+    pub high_water: u64,
+    pub extent_map_root: u64,
+}
+
+/// `encode_wal_record_into` without the checksum: writes the record for `ids[k]` / `pages[k*4096..]`
+/// into `dst` up to and including the trailer roots, and returns its length (the caller appends
+/// `xxh3(offset ‖ dst[..len])`), or 0 if `dst` is too short (it needs `WAL_RECORD_FIXED + n *
+/// WAL_PAGE_ENTRY`) or `pages` doesn't hold `ids.len()` pages.
+#[unsafe(no_mangle)]
+pub extern "C" fn wal_encode(dst: &mut [u8], txn_id: u64, ids: &[u64], pages: &[u8], roots: &WalRoots) -> usize {
+    let n = ids.len();
+    if n > 1_000_000 || pages.len() != n * PAGE_SIZE || dst.len() < WAL_RECORD_FIXED + n * WAL_PAGE_ENTRY {
+        return 0;
+    }
+    wr32(dst, 0, WAL_MAGIC);
+    wr64(dst, 4, txn_id);
+    wr32(dst, 12, n as u64);
+    wr32(dst, 16, 0);
+    let mut pos = WAL_HDR_LEN;
+    let mut k = 0;
+    while k < n {
+        let base = k * PAGE_SIZE;
+        wr64(dst, pos, ids[k]);
+        let (prefix_end, suffix_start) = used_span(pages, base);
+        if suffix_start > prefix_end + 4 {
+            dst[pos + 8] = 1;
+            wr16(dst, pos + 9, prefix_end);
+            wr16(dst, pos + 11, suffix_start);
+            pos += 13;
+            let mut i = 0;
+            while i < prefix_end {
+                dst[pos + i] = pages[base + i];
+                i += 1;
+            }
+            pos += prefix_end;
+            let suffix_len = PAGE_SIZE - suffix_start;
+            let mut j = 0;
+            while j < suffix_len {
+                dst[pos + j] = pages[base + suffix_start + j];
+                j += 1;
+            }
+            pos += suffix_len;
+        } else {
+            dst[pos + 8] = 0;
+            pos += 9;
+            let mut i = 0;
+            while i < PAGE_SIZE {
+                dst[pos + i] = pages[base + i];
+                i += 1;
+            }
+            pos += PAGE_SIZE;
+        }
+        k += 1;
+    }
+    wr64(dst, pos, roots.catalog_root);
+    wr64(dst, pos + 8, roots.freelist_root);
+    wr64(dst, pos + 16, roots.high_water);
+    wr64(dst, pos + 24, roots.extent_map_root);
+    pos += 32;
+    wr32(dst, 16, (pos + 8) as u64);
+    pos
+}

@@ -5,3 +5,5 @@ scratch/
 *.o
 .DS_Store
 __pycache__/
+# generated from upstream/ by bench0/gen-rref.sh (verbatim mpedb code, kept out of this repo)
+/bench0/src/rref.rs

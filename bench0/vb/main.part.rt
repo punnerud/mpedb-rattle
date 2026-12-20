@@ -1,0 +1,72 @@
+
+// ---------------------------------------------------------------- the probe program
+
+/// A users-shaped leaf: `n` cells of key = keycode(int 2*i) (9 bytes), inline value of 30 bytes.
+fn build_leaf(p: &mut [u8], n: usize) {
+    let mut i = 0;
+    while i < 4096 {
+        p[i] = 0;
+        i += 1;
+    }
+    p[0] = 2;
+    wr16(p, 2, n);
+    let mut top = 4096;
+    let mut c = n;
+    while c > 0 {
+        c -= 1;
+        let cell = 3 + 9 + 2 + 30;
+        top -= cell;
+        wr16(p, top, 9);
+        p[top + 2] = 0;
+        let u = ((2 * c) as u64) ^ 0x8000_0000_0000_0000;
+        p[top + 3] = 1;
+        let mut b = 0;
+        while b < 8 {
+            p[top + 4 + b] = (u >> (56 - 8 * b)) as u8;
+            b += 1;
+        }
+        wr16(p, top + 12, 30);
+        let mut v = 0;
+        while v < 30 {
+            p[top + 14 + v] = (c + v) as u8;
+            v += 1;
+        }
+        wr16(p, 16 + 2 * c, top);
+    }
+    wr16(p, 4, top);
+}
+
+fn main() -> u8 {
+    let mut page = [0u8; 4096];
+    let n = 60;
+    build_leaf(&mut page, n);
+    // probe keys 0..2n: even ones hit, odd ones miss
+    let mut keys = [0u8; 9 * 120];
+    let mut j = 0;
+    while j < 2 * n {
+        let u = (j as u64) ^ 0x8000_0000_0000_0000;
+        keys[9 * j] = 1;
+        let mut b = 0;
+        while b < 8 {
+            keys[9 * j + 1 + b] = (u >> (56 - 8 * b)) as u8;
+            b += 1;
+        }
+        j += 1;
+    }
+    let mut sum: i64 = 0;
+    let mut round = 0;
+    while round < 10000 {
+        // a value byte of the last cell: never read by the search, but it keeps an optimizer from
+        // hoisting the searches out of the round loop
+        page[4095] = round as u8;
+        let mut q = 0;
+        while q < 2 * n {
+            let k = (q + round) % (2 * n);
+            let r = bt_search(&page, &keys[9 * k..9 * k + 9]);
+            sum = sum.wrapping_add(r ^ (round as i64));
+            q += 1;
+        }
+        round += 1;
+    }
+    (sum % 251) as u8
+}

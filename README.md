@@ -12,6 +12,9 @@ mpedb builds exactly as before.
 
 Planning. Nothing is ported yet. The read-only study that this plan comes from is in
 [docs/STUDY.md](docs/STUDY.md) (mpedb at `70543d176049`), with its counts in `docs/inventory.json`.
+[docs/BENCH0.md](docs/BENCH0.md) measures what Rattle kernels would do to mpedb's numbers against SQLite:
+with today's baseline backend and call path every hot-path kernel is a net loss, and WAL decode is the
+only kernel that is free (it is cold). An optimizing backend and a leaf-call ABI come first.
 
 ## Plan
 
@@ -38,6 +41,7 @@ express yet, and the binding crates.
 | `tools/fetch-mpedb.sh` | clones that commit into `upstream/` (ignored) |
 | `tools/inventory.py` | the study's counting script: `python3 -I tools/inventory.py upstream > docs/inventory.json` |
 | `docs/STUDY.md` | the study |
+| `docs/BENCH0.md`, `bench0/` | the measurements before porting, and their code and scripts |
 
 ## Licensing
 

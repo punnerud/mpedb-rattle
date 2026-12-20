@@ -1,0 +1,178 @@
+diff --git a/crates/mpedb-core/src/btree.rs b/crates/mpedb-core/src/btree.rs
+index 6943166..c114143 100644
+--- a/crates/mpedb-core/src/btree.rs
++++ b/crates/mpedb-core/src/btree.rs
+@@ -93,7 +93,18 @@ fn init_node(p: &mut [u8], k: u8) {
+ /// Hostile bytes in the shared mapping must yield `Error::Corrupt`, never an
+ /// out-of-bounds panic: with nkeys and cell_start bounded here, every slot
+ /// read stays inside the page and cell offsets are checked in `cell_bytes`.
++/// BENCH0 (mpedb-rattle): `BENCH0_TRUST_PAGES=1` stands in for a proof that every node page a
++/// reader sees is well-formed: `check_node` passes, and `key_at` reads the key without validating
++/// the cell's value part and without slice bounds checks. Read once per process.
++fn b0_trust_pages() -> bool {
++    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *T.get_or_init(|| std::env::var_os("BENCH0_TRUST_PAGES").is_some())
++}
++
+ fn check_node(p: &[u8]) -> Result<()> {
++    if b0_trust_pages() {
++        return Ok(());
++    }
+     match kind(p) {
+         KIND_LEAF | KIND_BRANCH => {}
+         KIND_OVERFLOW => return Ok(()), // uses its own validated fields
+@@ -422,6 +433,16 @@ pub fn used_span(p: &[u8]) -> (usize, usize) {
+ // ---------- key search ----------
+ 
+ fn key_at(p: &[u8], i: usize) -> Result<&[u8]> {
++    if b0_trust_pages() {
++        // SAFETY (BENCH0 measurement only): assumes the proved page invariant.
++        unsafe {
++            let off = HDR + i * 2;
++            let c = u16::from_le_bytes([*p.get_unchecked(off), *p.get_unchecked(off + 1)]) as usize;
++            let klen = u16::from_le_bytes([*p.get_unchecked(c), *p.get_unchecked(c + 1)]) as usize;
++            let k0 = c + if kind(p) == KIND_LEAF { 3 } else { 2 };
++            return Ok(p.get_unchecked(k0..k0 + klen));
++        }
++    }
+     if kind(p) == KIND_LEAF {
+         Ok(leaf_cell(p, i)?.0)
+     } else {
+diff --git a/crates/mpedb-core/src/engine/write.rs b/crates/mpedb-core/src/engine/write.rs
+index b180497..862c7f5 100644
+--- a/crates/mpedb-core/src/engine/write.rs
++++ b/crates/mpedb-core/src/engine/write.rs
+@@ -454,7 +454,7 @@ impl<'e> WriteTxn<'e> {
+ 
+     pub(super) fn tree_root(&mut self, table_id: u32, index_no: u32) -> Result<(u64, u64)> {
+         if let Some(&e) = self.table_roots.get(&(table_id, index_no)) {
+-            if std::env::var_os("SP_TRACE").is_some() {
++            if crate::pagestore::b0_sp_trace() {
+                 eprintln!(
+                     "[sp] tree_root(t{table_id},i{index_no}) CACHE -> (root={}, count={})",
+                     e.0, e.1
+@@ -463,7 +463,7 @@ impl<'e> WriteTxn<'e> {
+             return Ok(e);
+         }
+         let (root, count, _gen) = catalog_entry(self, self.catalog_root, table_id, index_no)?;
+-        if std::env::var_os("SP_TRACE").is_some() {
++        if crate::pagestore::b0_sp_trace() {
+             eprintln!(
+                 "[sp] tree_root(t{table_id},i{index_no}) FALLBACK catalog_root={} -> (root={root}, count={count})",
+                 self.catalog_root
+@@ -474,7 +474,7 @@ impl<'e> WriteTxn<'e> {
+     }
+ 
+     pub(super) fn set_tree_root(&mut self, table_id: u32, index_no: u32, root: u64, count: u64) {
+-        if std::env::var_os("SP_TRACE").is_some() {
++        if crate::pagestore::b0_sp_trace() {
+             eprintln!("[sp] set_tree_root(t{table_id},i{index_no}) root={root} count={count}");
+         }
+         // `& 63`: deliberate mod-64 fold, unchanged by the sparse-footprint work
+diff --git a/crates/mpedb-core/src/engine/write/savepoint.rs b/crates/mpedb-core/src/engine/write/savepoint.rs
+index b34f7ba..687caef 100644
+--- a/crates/mpedb-core/src/engine/write/savepoint.rs
++++ b/crates/mpedb-core/src/engine/write/savepoint.rs
+@@ -62,7 +62,7 @@ impl<'e> WriteTxn<'e> {
+     /// them, so re-offering them is correct.
+     fn rollback_to_inner(&mut self, sp: TxnSavepoint) {
+         debug_assert!(!self.in_freelist_op);
+-        if std::env::var_os("SP_TRACE").is_some() {
++        if crate::pagestore::b0_sp_trace() {
+             let mut roots: Vec<_> = sp.table_roots.iter().collect();
+             roots.sort();
+             eprintln!(
+@@ -275,7 +275,7 @@ impl<'e> WriteTxn<'e> {
+             epoch: layer_epoch,
+             images: HashMap::new(),
+         });
+-        if std::env::var_os("SP_TRACE").is_some() {
++        if crate::pagestore::b0_sp_trace() {
+             eprintln!(
+                 "[sp] savepoint_full: pristine={} dirty={:?} layer_depth={} catalog_root={}",
+                 self.is_pristine(),
+diff --git a/crates/mpedb-core/src/pagestore.rs b/crates/mpedb-core/src/pagestore.rs
+index 6b564e6..48be87e 100644
+--- a/crates/mpedb-core/src/pagestore.rs
++++ b/crates/mpedb-core/src/pagestore.rs
+@@ -118,6 +118,22 @@ pub fn cow<S: PageStore + ?Sized>(store: &mut S, id: u64) -> Result<u64> {
+     if store.adopt_inplace(id)? {
+         return Ok(id);
+     }
++    if b0_cow_onecopy() {
++        // BENCH0 (mpedb-rattle): `BENCH0_COW_ONECOPY=1`: no zero-fill and one copy instead of
++        // memset + two copies (via a stack buffer). Sound only under the COW invariant that the
++        // committed page `id` is not written while this transaction copies it, and that `id` and
++        // `new_id` are different pages: the kind of fact a proof would carry.
++        let new_id = store.alloc_raw()?;
++        let src = store.page(id)?;
++        if src.len() != PAGE_SIZE {
++            return Err(Error::Internal("page store returned wrong page size".into()));
++        }
++        let sp = src.as_ptr();
++        let dst = store.page_mut(new_id)?;
++        unsafe { std::ptr::copy_nonoverlapping(sp, dst.as_mut_ptr(), PAGE_SIZE) };
++        store.free(id)?;
++        return Ok(new_id);
++    }
+     let new_id = store.alloc()?;
+     let src: [u8; PAGE_SIZE] = store.page(id)?.try_into().map_err(|_| {
+         Error::Internal("page store returned wrong page size".into())
+@@ -127,6 +143,24 @@ pub fn cow<S: PageStore + ?Sized>(store: &mut S, id: u64) -> Result<u64> {
+     Ok(new_id)
+ }
+ 
++/// BENCH0 (mpedb-rattle): read once per process.
++pub fn b0_cow_onecopy() -> bool {
++    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *T.get_or_init(|| std::env::var_os("BENCH0_COW_ONECOPY").is_some())
++}
++
++/// BENCH0 (mpedb-rattle): `BENCH0_CACHE_ENV=1` reads `SP_TRACE` once per process instead of
++/// calling getenv on every tree_root / set_tree_root / savepoint.
++pub fn b0_sp_trace() -> bool {
++    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if *C.get_or_init(|| std::env::var_os("BENCH0_CACHE_ENV").is_some()) {
++        *T.get_or_init(|| std::env::var_os("SP_TRACE").is_some())
++    } else {
++        std::env::var_os("SP_TRACE").is_some()
++    }
++}
++
+ /// Simple in-memory store for unit tests (also used by the SQL executor's
+ /// unit tests further up the stack).
+ #[cfg(any(test, feature = "teststore"))]
+diff --git a/crates/mpedb-core/src/shm/readers.rs b/crates/mpedb-core/src/shm/readers.rs
+index d11c896..adba0d2 100644
+--- a/crates/mpedb-core/src/shm/readers.rs
++++ b/crates/mpedb-core/src/shm/readers.rs
+@@ -71,6 +71,18 @@ impl Shm {
+             // forbids the store-buffering outcome where our pin store and the
+             // writer's reader-table scan both pass each other.
+             fence(Ordering::SeqCst);
++            // BENCH0 (mpedb-rattle): `BENCH0_CHEAP_RECHECK=1` (ungated durability only) replaces
++            // the second checksum-validated newest_meta with the two slots' raw txn ids: a newer
++            // commit (finished or in flight) shows a higher id and re-pins, as before. Whether
++            // that is sound is a protocol question (a model proof), not measured here.
++            if b0_cheap_recheck() && !matches!(self.durability, Durability::Commit | Durability::Wal) {
++                let ta = self.atomic_u64(Self::meta_off(META_PAGE_A) + M_TXN_ID).load(Ordering::Acquire);
++                let tb = self.atomic_u64(Self::meta_off(META_PAGE_B) + M_TXN_ID).load(Ordering::Acquire);
++                if ta.max(tb) == meta.txn_id {
++                    return Ok((idx, word, meta));
++                }
++                continue;
++            }
+             match self.newest_meta() {
+                 Ok(recheck) if recheck.txn_id == meta.txn_id => {
+                     return Ok((idx, word, meta));
+@@ -398,3 +410,9 @@ impl Shm {
+ 
+ 
+ }
++
++/// BENCH0 (mpedb-rattle): read once per process.
++fn b0_cheap_recheck() -> bool {
++    static T: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *T.get_or_init(|| std::env::var_os("BENCH0_CHEAP_RECHECK").is_some())
++}

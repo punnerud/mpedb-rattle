@@ -1,0 +1,24 @@
+[package]
+name = "bench0"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "BENCH0: Rust-to-Rattle call cost and kernel speed against mpedb's own Rust, arm64 macOS"
+
+[workspace]
+
+[dependencies]
+# mpedb at MPEDB_COMMIT (tools/fetch-mpedb.sh): the real encode_value, encode/decode_wal_record,
+# btree::insert/get and the TestStore to build real pages with.
+mpedb-core = { path = "../upstream/crates/mpedb-core", features = ["teststore"] }
+mpedb-types = { path = "../upstream/crates/mpedb-types" }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+libc = "0.2"
+
+[build-dependencies]
+rattle-build = { path = "/Volumes/StorSSD/rattle/rattle/tools/cargo/rattle-build" }
+
+# mpedb's own release profile (mpedb-bench repeats it): the Rust side is built as mpedb ships.
+[profile.release]
+lto = "thin"
+codegen-units = 1

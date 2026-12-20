@@ -286,6 +286,11 @@ wlock2/check.sh full
 wlock2/crash.sh full
 ```
 
+**On GitHub instead:** `.github/workflows/wlock2-bench.yml` runs the same build and comparison on a GitHub-hosted
+macOS runner (started by hand: Actions, wlock2-bench, Run workflow). It is a shared virtual machine with 3 cores, so
+16 processes are oversubscribed and absolute numbers differ from a Mac of one's own; the ratios between arms in the
+same run, paired by round, are the result. The summary is on the run's page and in its artifact.
+
 The question to answer is whether 0007's p99 at 16 processes is at or below `flock`'s, with throughput not
 below 0006's. If it is not, the three constants are the first thing to try. If the throughput loss is the
 problem, "woken waiters spin again" is a two-line change to 0006 to compare against.

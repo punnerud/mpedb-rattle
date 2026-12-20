@@ -1,0 +1,67 @@
+# WLOCK2's final comparison (docs/WLOCK2.md §9) on a GitHub-hosted macOS runner: flock, 0006, 0007 and
+# SQLite at 1, 2, 4, 8 and 16 writer processes, rounds paired. Started by hand only.
+# A hosted runner is a shared virtual machine with 3 cores, so its absolute numbers are not this
+# project's Mac numbers; the ratios between arms within one run are what it is for.
+name: wlock2-bench
+on:
+  workflow_dispatch:
+    inputs:
+      reps:
+        description: rounds
+        default: "15"
+      runner:
+        description: macOS runner label
+        default: macos-15
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    env:
+      MPEDB_RATTLE_CI: "1"
+      MPEDB_RATTLE_ROOT: ${{ github.workspace }}
+      JOBS: "3"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Machine
+        run: |
+          sw_vers; sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize; uname -m
+      - name: mpedb at MPEDB_COMMIT
+        run: |
+          mkdir -p scratch/wlock2
+          git clone -q --filter=blob:none https://github.com/punnerud/mpedb scratch/wlock2/work
+          git -C scratch/wlock2/work checkout -q --detach "$(tr -d '[:space:]' < MPEDB_COMMIT)"
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo --version
+      - name: Build the four arms
+        run: wlock2/bench/build.sh
+      - name: Smoke test
+        run: wlock2/bench/final.sh --smoke
+      - name: Wait for the machine to settle
+        run: |
+          for i in $(seq 1 60); do
+            l=$(sysctl -n vm.loadavg | awk '{print $2}')
+            awk -v l="$l" 'BEGIN{exit !(l < 1.5)}' && { echo "load $l"; exit 0; }
+            sleep 10
+          done
+          echo "load still $(sysctl -n vm.loadavg): going on; the summary shows the load before each run"
+      - name: Benchmark
+        run: MAXLOAD=100 REPS=${{ inputs.reps }} wlock2/bench/final.sh
+      - name: Summary
+        if: always()
+        run: |
+          for f in scratch/runs/wlock2-day/summary.md scratch/runs/wlock2-smoke/summary.md; do
+            [ -f "$f" ] && { echo "## $f"; cat "$f"; } >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wlock2-bench
+          path: |
+            scratch/runs/
+            scratch/wlock2/logs/
+          retention-days: 90

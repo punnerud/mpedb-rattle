@@ -26,7 +26,8 @@ for arm in ${ARMS:-flock 0006 0007}; do
   echo "$arm $(shasum -a 256 "$W/bin/$arm/mpedb" | cut -c1-16)"
 done
 export CARGO_TARGET_DIR=$W/target-sqlite
-(cd "$R/wlock2/bench/sqlite-incr" && quiet "$CARGO" build --release --offline -j "${JOBS:-2}") > "$W/logs/build-bench-sqlite.log" 2>&1 \
+net=--offline; [ -z "${MPEDB_RATTLE_CI:-}" ] || net=--locked   # CI fetches the crates, at Cargo.lock's versions
+(cd "$R/wlock2/bench/sqlite-incr" && quiet "$CARGO" build --release "$net" -j "${JOBS:-2}") > "$W/logs/build-bench-sqlite.log" 2>&1 \
   || { tail -20 "$W/logs/build-bench-sqlite.log" >&2; exit 1; }
 cp "$CARGO_TARGET_DIR/release/sqlite-incr" "$W/bin/sqlite-incr"
 echo "sqlite $(shasum -a 256 "$W/bin/sqlite-incr" | cut -c1-16)"

@@ -29,7 +29,7 @@ load() { sysctl -n vm.loadavg | awk '{print $2}'; }
 if [ $smoke = 0 ]; then
   awk -v l="$(load)" -v m="${MAXLOAD:-1.5}" 'BEGIN{exit !(l > m)}' \
     && { echo "load $(load) > ${MAXLOAD:-1.5}: other jobs are running, so the numbers would be wrong (MAXLOAD=... to override)" >&2; exit 1; }
-  pmset -g batt | grep -q "AC Power" || { echo "on battery: not comparable" >&2; exit 1; }
+  [ -n "${MPEDB_RATTLE_CI:-}" ] || pmset -g batt | grep -q "AC Power" || { echo "on battery: not comparable" >&2; exit 1; }
 fi
 [ -e "$OUT/runs.jsonl" ] && { echo "$OUT already has runs: move it, or set OUT" >&2; exit 1; }
 mkdir -p "$OUT"

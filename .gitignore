@@ -1,0 +1,7 @@
+# The pinned mpedb checkout (tools/fetch-mpedb.sh) and build output.
+/upstream/
+target/
+scratch/
+*.o
+.DS_Store
+__pycache__/

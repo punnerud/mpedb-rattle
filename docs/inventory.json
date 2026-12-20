@@ -1,0 +1,2575 @@
+[
+ {
+  "crate": "mpedb",
+  "deps": {
+   "libc": {
+    "workspace": true
+   },
+   "rusqlite": {
+    "version": "0.31",
+    "features": [
+     "bundled"
+    ],
+    "optional": true
+   },
+   "mpedb-sqlitefmt": {
+    "path": "../mpedb-sqlitefmt"
+   },
+   "mpedb-types": {
+    "workspace": true
+   },
+   "mpedb-core": {
+    "workspace": true
+   },
+   "mpedb-sql": {
+    "workspace": true
+   },
+   "blake3": {
+    "workspace": true
+   },
+   "toml": {
+    "workspace": true
+   },
+   "mpedb-spell": {
+    "workspace": true
+   }
+  },
+  "dev": {
+   "mpedb-testkit": {
+    "path": "../mpedb-testkit"
+   },
+   "rusqlite": {
+    "version": "0.31",
+    "features": [
+     "bundled",
+     "functions"
+    ]
+   }
+  },
+  "build_deps": {},
+  "lib": {},
+  "features": [
+   "leakstat",
+   "js-clock",
+   "pg-dialect",
+   "sqlite-checkpoint"
+  ],
+  "build_rs": false,
+  "lines": {
+   "src": 49466,
+   "tests": 59645,
+   "other": 5620
+  },
+  "counts": {
+   "unsafe_blk": 1,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 41,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 4,
+   "process": 0,
+   "ffi": 0,
+   "libc": 4,
+   "async": 0,
+   "macro_rules": 1,
+   "generic_impl": 14,
+   "dyn": 171,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/exec/gather.rs",
+     1
+    ]
+   ],
+   "atomic": [
+    [
+     "src/exec/parallel.rs",
+     13
+    ],
+    [
+     "src/database_open.rs",
+     8
+    ],
+    [
+     "src/lib.rs",
+     7
+    ],
+    [
+     "src/ring_exec.rs",
+     6
+    ]
+   ],
+   "threads": [
+    [
+     "src/sqlite_overlay.rs",
+     2
+    ],
+    [
+     "src/exec/parallel.rs",
+     2
+    ]
+   ],
+   "libc": [
+    [
+     "src/exec/gather.rs",
+     4
+    ]
+   ],
+   "macro_rules": [
+    [
+     "src/lib.rs",
+     1
+    ]
+   ],
+   "generic_impl": [
+    [
+     "src/lib.rs",
+     4
+    ],
+    [
+     "src/testdb.rs",
+     3
+    ],
+    [
+     "src/stream.rs",
+     1
+    ],
+    [
+     "src/rretl_map.rs",
+     1
+    ]
+   ],
+   "dyn": [
+    [
+     "src/exec/ctx.rs",
+     29
+    ],
+    [
+     "src/exec/select.rs",
+     17
+    ],
+    [
+     "src/exec/gather.rs",
+     11
+    ],
+    [
+     "src/exec/aggregate.rs",
+     11
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-bench",
+  "deps": {
+   "mpedb": {
+    "path": "../mpedb"
+   },
+   "mpedb-core": {
+    "path": "../mpedb-core"
+   },
+   "mpedb-types": {
+    "path": "../mpedb-types"
+   },
+   "libc": "0.2",
+   "rusqlite": {
+    "version": "0.31",
+    "features": [
+     "bundled"
+    ]
+   },
+   "turso": "0.7",
+   "tokio": {
+    "version": "1",
+    "features": [
+     "rt"
+    ]
+   },
+   "postgres": "0.19"
+  },
+  "dev": {
+   "mpedb-testkit": {
+    "path": "../mpedb-testkit"
+   }
+  },
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 7627,
+   "tests": 0,
+   "other": 245
+  },
+  "counts": {
+   "unsafe_blk": 5,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 13,
+   "fence": 0,
+   "mmap": 3,
+   "futex": 1,
+   "filelock": 1,
+   "threads": 28,
+   "process": 12,
+   "ffi": 0,
+   "libc": 6,
+   "async": 8,
+   "macro_rules": 0,
+   "generic_impl": 0,
+   "dyn": 20,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/extents.rs",
+     4
+    ],
+    [
+     "src/main.rs",
+     1
+    ]
+   ],
+   "atomic": [
+    [
+     "src/notify.rs",
+     6
+    ],
+    [
+     "src/eng_mpedb.rs",
+     3
+    ],
+    [
+     "src/workloads.rs",
+     2
+    ],
+    [
+     "src/doc_load.rs",
+     2
+    ]
+   ],
+   "mmap": [
+    [
+     "src/report.rs",
+     3
+    ]
+   ],
+   "futex": [
+    [
+     "src/notify.rs",
+     1
+    ]
+   ],
+   "filelock": [
+    [
+     "src/report.rs",
+     1
+    ]
+   ],
+   "threads": [
+    [
+     "src/notify.rs",
+     11
+    ],
+    [
+     "src/doc_load.rs",
+     8
+    ],
+    [
+     "src/notify_load.rs",
+     3
+    ],
+    [
+     "src/eng_turso.rs",
+     2
+    ]
+   ],
+   "process": [
+    [
+     "src/eng_pg.rs",
+     5
+    ],
+    [
+     "src/util.rs",
+     4
+    ],
+    [
+     "src/doc_load.rs",
+     1
+    ],
+    [
+     "src/main.rs",
+     1
+    ]
+   ],
+   "libc": [
+    [
+     "src/extents.rs",
+     4
+    ],
+    [
+     "src/util.rs",
+     2
+    ]
+   ],
+   "async": [
+    [
+     "src/eng_turso.rs",
+     8
+    ]
+   ],
+   "dyn": [
+    [
+     "src/workloads.rs",
+     10
+    ],
+    [
+     "src/eng_turso.rs",
+     1
+    ],
+    [
+     "src/util.rs",
+     1
+    ],
+    [
+     "src/engines.rs",
+     1
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-capi",
+  "deps": {
+   "mpedb": {
+    "path": "../mpedb"
+   },
+   "mpedb-sqlitefmt": {
+    "path": "../mpedb-sqlitefmt"
+   },
+   "libc": "0.2"
+  },
+  "dev": {},
+  "build_deps": {
+   "cc": "1"
+  },
+  "lib": {
+   "name": "mpedb_sqlite3",
+   "crate-type": [
+    "cdylib",
+    "rlib"
+   ]
+  },
+  "features": [],
+  "build_rs": true,
+  "lines": {
+   "src": 11728,
+   "tests": 7417,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 11,
+   "unsafe_fn": 156,
+   "unsafe_impl": 6,
+   "atomic": 6,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 3,
+   "threads": 2,
+   "process": 0,
+   "ffi": 233,
+   "libc": 12,
+   "async": 0,
+   "macro_rules": 2,
+   "generic_impl": 1,
+   "dyn": 4,
+   "transmute": 22,
+   "raw_ptr": 364
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/udf.rs",
+     5
+    ],
+    [
+     "src/exec.rs",
+     3
+    ],
+    [
+     "src/open.rs",
+     2
+    ],
+    [
+     "src/blob.rs",
+     1
+    ]
+   ],
+   "unsafe_fn": [
+    [
+     "src/stmt.rs",
+     52
+    ],
+    [
+     "src/ext.rs",
+     50
+    ],
+    [
+     "src/udf.rs",
+     17
+    ],
+    [
+     "src/open.rs",
+     11
+    ]
+   ],
+   "unsafe_impl": [
+    [
+     "src/udf.rs",
+     6
+    ]
+   ],
+   "atomic": [
+    [
+     "src/lib.rs",
+     5
+    ],
+    [
+     "src/open.rs",
+     1
+    ]
+   ],
+   "filelock": [
+    [
+     "src/open.rs",
+     3
+    ]
+   ],
+   "threads": [
+    [
+     "src/exec.rs",
+     1
+    ],
+    [
+     "src/ext.rs",
+     1
+    ]
+   ],
+   "ffi": [
+    [
+     "src/ext.rs",
+     99
+    ],
+    [
+     "src/stmt.rs",
+     85
+    ],
+    [
+     "src/blob.rs",
+     16
+    ],
+    [
+     "src/open.rs",
+     14
+    ]
+   ],
+   "libc": [
+    [
+     "src/stmt.rs",
+     5
+    ],
+    [
+     "src/open.rs",
+     5
+    ],
+    [
+     "src/lib.rs",
+     1
+    ],
+    [
+     "src/udf.rs",
+     1
+    ]
+   ],
+   "macro_rules": [
+    [
+     "src/printf.rs",
+     1
+    ],
+    [
+     "src/lib.rs",
+     1
+    ]
+   ],
+   "generic_impl": [
+    [
+     "src/introspect/mod.rs",
+     1
+    ]
+   ],
+   "dyn": [
+    [
+     "src/udf.rs",
+     3
+    ],
+    [
+     "src/introspect/master.rs",
+     1
+    ]
+   ],
+   "transmute": [
+    [
+     "src/ext.rs",
+     9
+    ],
+    [
+     "src/udf.rs",
+     8
+    ],
+    [
+     "src/stmt.rs",
+     3
+    ],
+    [
+     "src/exec.rs",
+     1
+    ]
+   ],
+   "raw_ptr": [
+    [
+     "src/ext.rs",
+     121
+    ],
+    [
+     "src/stmt.rs",
+     104
+    ],
+    [
+     "src/udf.rs",
+     57
+    ],
+    [
+     "src/blob.rs",
+     25
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-cli",
+  "deps": {
+   "oracle-client": {
+    "version": "0.6.3",
+    "optional": true
+   },
+   "mpedb-sqlitefmt": {
+    "path": "../mpedb-sqlitefmt"
+   },
+   "mpedb": {
+    "workspace": true,
+    "features": [
+     "sqlite-checkpoint"
+    ]
+   },
+   "mpedb-core": {
+    "workspace": true
+   },
+   "mpedb-proc": {
+    "workspace": true
+   },
+   "mpedb-mirror": {
+    "workspace": true
+   },
+   "mpedb-types": {
+    "workspace": true
+   },
+   "libc": {
+    "workspace": true
+   },
+   "postgres": "0.19",
+   "rusqlite": {
+    "version": "0.31",
+    "features": [
+     "bundled"
+    ]
+   },
+   "rustyline": {
+    "version": "18",
+    "default-features": false
+   }
+  },
+  "dev": {
+   "mpedb-testkit": {
+    "path": "../mpedb-testkit"
+   }
+  },
+  "build_deps": {},
+  "lib": {},
+  "features": [
+   "default",
+   "oracle-source"
+  ],
+  "build_rs": false,
+  "lines": {
+   "src": 12358,
+   "tests": 2941,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 6,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 6,
+   "fence": 0,
+   "mmap": 2,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 16,
+   "process": 20,
+   "ffi": 0,
+   "libc": 15,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 0,
+   "dyn": 6,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/line.rs",
+     5
+    ],
+    [
+     "src/main.rs",
+     1
+    ]
+   ],
+   "atomic": [
+    [
+     "src/util.rs",
+     3
+    ],
+    [
+     "src/openpath.rs",
+     3
+    ]
+   ],
+   "mmap": [
+    [
+     "src/powerloss_commit.rs",
+     1
+    ],
+    [
+     "src/main.rs",
+     1
+    ]
+   ],
+   "threads": [
+    [
+     "src/mirror_collide.rs",
+     3
+    ],
+    [
+     "src/collide.rs",
+     3
+    ],
+    [
+     "src/util.rs",
+     2
+    ],
+    [
+     "src/crash.rs",
+     2
+    ]
+   ],
+   "process": [
+    [
+     "src/map_collide.rs",
+     6
+    ],
+    [
+     "src/mirror_collide.rs",
+     6
+    ],
+    [
+     "src/queue_collide.rs",
+     2
+    ],
+    [
+     "src/powerloss_commit.rs",
+     1
+    ]
+   ],
+   "libc": [
+    [
+     "src/line.rs",
+     12
+    ],
+    [
+     "src/main.rs",
+     3
+    ]
+   ],
+   "dyn": [
+    [
+     "src/mirror.rs",
+     2
+    ],
+    [
+     "src/csvload.rs",
+     2
+    ],
+    [
+     "src/mirror_collide.rs",
+     1
+    ],
+    [
+     "src/bench.rs",
+     1
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-core",
+  "deps": {
+   "mpedb-types": {
+    "workspace": true
+   },
+   "libc": {
+    "workspace": true
+   },
+   "xxhash-rust": {
+    "workspace": true
+   },
+   "js-sys@cfg(target_arch = \"wasm32\")": {
+    "version": "0.3",
+    "optional": true
+   },
+   "wasmtimer@cfg(target_arch = \"wasm32\")": {
+    "version": "0.4",
+    "optional": true
+   }
+  },
+  "dev": {
+   "mpedb-testkit": {
+    "path": "../mpedb-testkit"
+   }
+  },
+  "build_deps": {},
+  "lib": {},
+  "features": [
+   "teststore",
+   "leakstat",
+   "js-clock"
+  ],
+  "build_rs": false,
+  "lines": {
+   "src": 24822,
+   "tests": 1248,
+   "other": 131
+  },
+  "counts": {
+   "unsafe_blk": 135,
+   "unsafe_fn": 20,
+   "unsafe_impl": 8,
+   "atomic": 89,
+   "fence": 4,
+   "mmap": 34,
+   "futex": 4,
+   "filelock": 25,
+   "threads": 18,
+   "process": 7,
+   "ffi": 1,
+   "libc": 188,
+   "async": 0,
+   "macro_rules": 3,
+   "generic_impl": 10,
+   "dyn": 7,
+   "transmute": 0,
+   "raw_ptr": 78
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/os.rs",
+     56
+    ],
+    [
+     "src/wincompat.rs",
+     29
+    ],
+    [
+     "src/shm/open.rs",
+     19
+    ],
+    [
+     "src/shm/pages.rs",
+     19
+    ]
+   ],
+   "unsafe_fn": [
+    [
+     "src/wasmcompat.rs",
+     9
+    ],
+    [
+     "src/wincompat.rs",
+     9
+    ],
+    [
+     "src/os.rs",
+     2
+    ]
+   ],
+   "unsafe_impl": [
+    [
+     "src/os.rs",
+     4
+    ],
+    [
+     "src/wincompat.rs",
+     2
+    ],
+    [
+     "src/shm.rs",
+     2
+    ]
+   ],
+   "atomic": [
+    [
+     "src/shm.rs",
+     18
+    ],
+    [
+     "src/shm/pages.rs",
+     13
+    ],
+    [
+     "src/engine/mod.rs",
+     11
+    ],
+    [
+     "src/ring.rs",
+     9
+    ]
+   ],
+   "fence": [
+    [
+     "src/shm/readers.rs",
+     3
+    ],
+    [
+     "src/shm/pages.rs",
+     1
+    ]
+   ],
+   "mmap": [
+    [
+     "src/os.rs",
+     7
+    ],
+    [
+     "src/shm/open.rs",
+     7
+    ],
+    [
+     "src/wasmcompat.rs",
+     6
+    ],
+    [
+     "src/wincompat.rs",
+     5
+    ]
+   ],
+   "futex": [
+    [
+     "src/os.rs",
+     2
+    ],
+    [
+     "src/wincompat.rs",
+     2
+    ]
+   ],
+   "filelock": [
+    [
+     "src/os.rs",
+     16
+    ],
+    [
+     "src/shm.rs",
+     4
+    ],
+    [
+     "src/wincompat.rs",
+     3
+    ],
+    [
+     "src/wasmcompat.rs",
+     2
+    ]
+   ],
+   "threads": [
+    [
+     "src/os.rs",
+     7
+    ],
+    [
+     "src/engine/mod.rs",
+     4
+    ],
+    [
+     "src/wincompat.rs",
+     2
+    ],
+    [
+     "src/ring.rs",
+     2
+    ]
+   ],
+   "process": [
+    [
+     "src/os.rs",
+     3
+    ],
+    [
+     "src/wincompat.rs",
+     2
+    ],
+    [
+     "src/wasmcompat.rs",
+     1
+    ],
+    [
+     "src/shm/open.rs",
+     1
+    ]
+   ],
+   "ffi": [
+    [
+     "src/wasmcompat.rs",
+     1
+    ]
+   ],
+   "libc": [
+    [
+     "src/os.rs",
+     123
+    ],
+    [
+     "src/shm/open.rs",
+     22
+    ],
+    [
+     "src/shm.rs",
+     21
+    ],
+    [
+     "src/shm/pages.rs",
+     17
+    ]
+   ],
+   "macro_rules": [
+    [
+     "src/btree.rs",
+     2
+    ],
+    [
+     "src/engine/mod.rs",
+     1
+    ]
+   ],
+   "generic_impl": [
+    [
+     "src/btree.rs",
+     2
+    ],
+    [
+     "src/shm.rs",
+     1
+    ],
+    [
+     "src/ring.rs",
+     1
+    ],
+    [
+     "src/engine/commit.rs",
+     1
+    ]
+   ],
+   "dyn": [
+    [
+     "src/engine/read.rs",
+     3
+    ],
+    [
+     "src/btree.rs",
+     2
+    ],
+    [
+     "src/engine/schema_bundle.rs",
+     1
+    ],
+    [
+     "src/engine/write.rs",
+     1
+    ]
+   ],
+   "raw_ptr": [
+    [
+     "src/wincompat.rs",
+     36
+    ],
+    [
+     "src/shm/open.rs",
+     13
+    ],
+    [
+     "src/os.rs",
+     11
+    ],
+    [
+     "src/wasmcompat.rs",
+     7
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-fs",
+  "deps": {
+   "mpedb": {
+    "path": "../mpedb"
+   },
+   "fuser": {
+    "version": "0.18",
+    "default-features": false
+   },
+   "libc": "0.2",
+   "flate2": {
+    "version": "1",
+    "default-features": false,
+    "features": [
+     "rust_backend"
+    ]
+   }
+  },
+  "dev": {},
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 508,
+   "tests": 0,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 2,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 0,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 0,
+   "process": 0,
+   "ffi": 0,
+   "libc": 5,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 0,
+   "dyn": 0,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/main.rs",
+     2
+    ]
+   ],
+   "libc": [
+    [
+     "src/main.rs",
+     5
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-graphbench",
+  "deps": {
+   "mpedb": {
+    "workspace": true
+   }
+  },
+  "dev": {},
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 808,
+   "tests": 0,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 0,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 0,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 0,
+   "process": 0,
+   "ffi": 0,
+   "libc": 0,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 0,
+   "dyn": 6,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "dyn": [
+    [
+     "src/main.rs",
+     6
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-host",
+  "deps": {
+   "serde": {
+    "workspace": true
+   },
+   "toml": {
+    "workspace": true
+   },
+   "cap-std": "4",
+   "getrandom": "0.4",
+   "libc": {
+    "workspace": true
+   },
+   "reqwest": {
+    "version": "0.12",
+    "default-features": false,
+    "features": [
+     "blocking",
+     "rustls-tls"
+    ],
+    "optional": true
+   },
+   "serde_json": {
+    "version": "1",
+    "optional": true
+   },
+   "url": {
+    "version": "2",
+    "optional": true
+   }
+  },
+  "dev": {
+   "tempfile": "3"
+  },
+  "build_deps": {},
+  "lib": {},
+  "features": [
+   "default",
+   "http"
+  ],
+  "build_rs": false,
+  "lines": {
+   "src": 912,
+   "tests": 670,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 0,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 4,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 0,
+   "process": 0,
+   "ffi": 0,
+   "libc": 1,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 1,
+   "dyn": 0,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "atomic": [
+    [
+     "src/runtime.rs",
+     4
+    ]
+   ],
+   "libc": [
+    [
+     "src/native.rs",
+     1
+    ]
+   ],
+   "generic_impl": [
+    [
+     "src/runtime.rs",
+     1
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-mirror",
+  "deps": {
+   "mpedb": {
+    "workspace": true
+   },
+   "mpedb-core": {
+    "workspace": true
+   },
+   "mpedb-types": {
+    "workspace": true
+   },
+   "xxhash-rust": {
+    "workspace": true
+   },
+   "blake3": {
+    "workspace": true
+   },
+   "serde": {
+    "workspace": true
+   },
+   "serde_json": "1",
+   "getrandom": "0.4",
+   "rusqlite": {
+    "version": "0.31",
+    "features": [
+     "bundled"
+    ]
+   },
+   "postgres": "0.19",
+   "mysql": {
+    "version": "25",
+    "default-features": false,
+    "features": [
+     "minimal"
+    ]
+   },
+   "oracle-client": {
+    "version": "0.6.3",
+    "optional": true
+   },
+   "toml": {
+    "workspace": true
+   },
+   "libc": {
+    "workspace": true
+   }
+  },
+  "dev": {
+   "mpedb-testkit": {
+    "path": "../mpedb-testkit"
+   },
+   "mpedb-proc": {
+    "path": "../mpedb-proc"
+   }
+  },
+  "build_deps": {},
+  "lib": {},
+  "features": [
+   "oracle-source"
+  ],
+  "build_rs": false,
+  "lines": {
+   "src": 18475,
+   "tests": 6547,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 1,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 3,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 4,
+   "process": 7,
+   "ffi": 0,
+   "libc": 1,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 1,
+   "dyn": 21,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/sourcecfg.rs",
+     1
+    ]
+   ],
+   "atomic": [
+    [
+     "src/pg_harness.rs",
+     3
+    ]
+   ],
+   "threads": [
+    [
+     "src/mysql_tests.rs",
+     3
+    ],
+    [
+     "src/oracle_roundtrip_tests.rs",
+     1
+    ]
+   ],
+   "process": [
+    [
+     "src/pg_harness.rs",
+     5
+    ],
+    [
+     "src/mysql_tests.rs",
+     2
+    ]
+   ],
+   "libc": [
+    [
+     "src/sourcecfg.rs",
+     1
+    ]
+   ],
+   "generic_impl": [
+    [
+     "src/push/outbox.rs",
+     1
+    ]
+   ],
+   "dyn": [
+    [
+     "src/pg_adapter.rs",
+     13
+    ],
+    [
+     "src/pg_export.rs",
+     3
+    ],
+    [
+     "src/oracle_source/snapshot.rs",
+     2
+    ],
+    [
+     "src/oracle_source/write.rs",
+     1
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-olapbench",
+  "deps": {
+   "mpedb": {
+    "path": "../mpedb"
+   },
+   "mpedb-types": {
+    "path": "../mpedb-types"
+   },
+   "duckdb": {
+    "version": "1",
+    "features": [
+     "bundled"
+    ]
+   },
+   "rusqlite": {
+    "version": "0.32",
+    "features": [
+     "bundled"
+    ]
+   },
+   "postgres": "0.19",
+   "mysql": {
+    "version": "25",
+    "default-features": false,
+    "features": [
+     "minimal"
+    ]
+   }
+  },
+  "dev": {},
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 1938,
+   "tests": 0,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 0,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 0,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 1,
+   "process": 5,
+   "ffi": 0,
+   "libc": 0,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 0,
+   "dyn": 25,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "threads": [
+    [
+     "src/eng_mysql.rs",
+     1
+    ]
+   ],
+   "process": [
+    [
+     "src/eng_postgres.rs",
+     3
+    ],
+    [
+     "src/eng_mysql.rs",
+     2
+    ]
+   ],
+   "dyn": [
+    [
+     "src/eng_postgres.rs",
+     7
+    ],
+    [
+     "src/eng_mysql.rs",
+     5
+    ],
+    [
+     "src/eng_mpedb.rs",
+     5
+    ],
+    [
+     "src/eng_duckdb.rs",
+     3
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-pg",
+  "deps": {
+   "mpedb": {
+    "path": "../mpedb"
+   },
+   "mpedb-sql": {
+    "path": "../mpedb-sql",
+    "features": [
+     "pg-dialect"
+    ]
+   },
+   "mpedb-types": {
+    "path": "../mpedb-types"
+   }
+  },
+  "dev": {
+   "mpedb-testkit": {
+    "path": "../mpedb-testkit"
+   }
+  },
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 6580,
+   "tests": 1725,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 3,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 4,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 1,
+   "process": 3,
+   "ffi": 0,
+   "libc": 0,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 3,
+   "dyn": 0,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/bin/mpedb_pg.rs",
+     2
+    ],
+    [
+     "src/bin/pg_regress_diff/main.rs",
+     1
+    ]
+   ],
+   "atomic": [
+    [
+     "src/bin/pg_regress_diff/main.rs",
+     3
+    ],
+    [
+     "src/bin/pg_regress_diff/tests.rs",
+     1
+    ]
+   ],
+   "threads": [
+    [
+     "src/bin/pg_regress_diff/main.rs",
+     1
+    ]
+   ],
+   "process": [
+    [
+     "src/bin/pg_regress_diff/main.rs",
+     3
+    ]
+   ],
+   "generic_impl": [
+    [
+     "src/session.rs",
+     3
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-proc",
+  "deps": {
+   "mpedb": {
+    "workspace": true
+   },
+   "mpedb-sql": {
+    "workspace": true
+   },
+   "mpedb-types": {
+    "workspace": true
+   },
+   "mpedb-spell": {
+    "workspace": true
+   },
+   "blake3": {
+    "workspace": true
+   }
+  },
+  "dev": {
+   "mpedb-testkit": {
+    "path": "../mpedb-testkit"
+   },
+   "mpedb-core": {
+    "workspace": true
+   }
+  },
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 746,
+   "tests": 3104,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 0,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 0,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 0,
+   "process": 0,
+   "ffi": 0,
+   "libc": 0,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 1,
+   "dyn": 0,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "generic_impl": [
+    [
+     "src/engine.rs",
+     1
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-py",
+  "deps": {
+   "mpedb": {
+    "workspace": true,
+    "features": [
+     "sqlite-checkpoint"
+    ]
+   },
+   "rusqlite": {
+    "version": "0.31",
+    "features": [
+     "bundled"
+    ]
+   },
+   "chrono": "0.4",
+   "pyo3": {
+    "version": "0.29.0",
+    "features": [
+     "extension-module",
+     "abi3-py310",
+     "chrono"
+    ]
+   }
+  },
+  "dev": {},
+  "build_deps": {},
+  "lib": {
+   "name": "mpedb_py",
+   "crate-type": [
+    "cdylib"
+   ]
+  },
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 4291,
+   "tests": 0,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 2,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 0,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 10,
+   "process": 0,
+   "ffi": 98,
+   "libc": 0,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 0,
+   "dyn": 1,
+   "transmute": 2,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/lib.rs",
+     1
+    ],
+    [
+     "src/pydbapi.rs",
+     1
+    ]
+   ],
+   "threads": [
+    [
+     "src/lib.rs",
+     7
+    ],
+    [
+     "src/pydbapi.rs",
+     3
+    ]
+   ],
+   "ffi": [
+    [
+     "src/lib.rs",
+     42
+    ],
+    [
+     "src/pydbapi.rs",
+     21
+    ],
+    [
+     "src/pyingest.rs",
+     19
+    ],
+    [
+     "src/pyrretl.rs",
+     16
+    ]
+   ],
+   "dyn": [
+    [
+     "src/pydbapi.rs",
+     1
+    ]
+   ],
+   "transmute": [
+    [
+     "src/lib.rs",
+     1
+    ],
+    [
+     "src/pydbapi.rs",
+     1
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-redis",
+  "deps": {
+   "mpedb": {
+    "path": "../mpedb"
+   },
+   "mpedb-core": {
+    "path": "../mpedb-core"
+   },
+   "mpedb-types": {
+    "path": "../mpedb-types"
+   },
+   "serde": {
+    "version": "1",
+    "features": [
+     "derive"
+    ]
+   },
+   "toml": "0.8",
+   "zstd": "0.13",
+   "mio": {
+    "version": "1",
+    "features": [
+     "os-poll",
+     "net"
+    ]
+   },
+   "libc@cfg(unix)": "0.2"
+  },
+  "dev": {
+   "mpedb-testkit": {
+    "path": "../mpedb-testkit"
+   }
+  },
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 4974,
+   "tests": 63,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 2,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 17,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 2,
+   "threads": 4,
+   "process": 0,
+   "ffi": 2,
+   "libc": 10,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 0,
+   "dyn": 21,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/server.rs",
+     2
+    ]
+   ],
+   "atomic": [
+    [
+     "src/server.rs",
+     8
+    ],
+    [
+     "src/store.rs",
+     6
+    ],
+    [
+     "src/cmd.rs",
+     3
+    ]
+   ],
+   "filelock": [
+    [
+     "src/server.rs",
+     2
+    ]
+   ],
+   "threads": [
+    [
+     "src/server.rs",
+     4
+    ]
+   ],
+   "ffi": [
+    [
+     "src/server.rs",
+     2
+    ]
+   ],
+   "libc": [
+    [
+     "src/server.rs",
+     10
+    ]
+   ],
+   "dyn": [
+    [
+     "src/store.rs",
+     21
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-routebench",
+  "deps": {
+   "mpedb": {
+    "workspace": true
+   },
+   "mpedb-sql": {
+    "workspace": true
+   }
+  },
+  "dev": {},
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 484,
+   "tests": 0,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 0,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 0,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 0,
+   "process": 1,
+   "ffi": 0,
+   "libc": 0,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 0,
+   "dyn": 3,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "process": [
+    [
+     "src/main.rs",
+     1
+    ]
+   ],
+   "dyn": [
+    [
+     "src/main.rs",
+     3
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-sdk",
+  "deps": {
+   "mpedb": {
+    "workspace": true
+   }
+  },
+  "dev": {
+   "mpedb-testkit": {
+    "path": "../mpedb-testkit"
+   }
+  },
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 306,
+   "tests": 0,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 0,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 3,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 0,
+   "process": 0,
+   "ffi": 0,
+   "libc": 0,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 1,
+   "dyn": 0,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "atomic": [
+    [
+     "src/lib.rs",
+     3
+    ]
+   ],
+   "generic_impl": [
+    [
+     "src/lib.rs",
+     1
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-spell",
+  "deps": {
+   "mpedb-types": {
+    "workspace": true
+   },
+   "blake3": {
+    "workspace": true
+   },
+   "rustpython-parser": {
+    "version": "0.4",
+    "default-features": false,
+    "features": [
+     "num-bigint"
+    ]
+   },
+   "syn": {
+    "version": "2",
+    "features": [
+     "full"
+    ]
+   },
+   "proc-macro2": {
+    "version": "1",
+    "features": [
+     "span-locations"
+    ]
+   },
+   "num-bigint": "0.4",
+   "num-integer": "0.1",
+   "num-traits": "0.2"
+  },
+  "dev": {},
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 19667,
+   "tests": 0,
+   "other": 70
+  },
+  "counts": {
+   "unsafe_blk": 1,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 0,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 5,
+   "process": 0,
+   "ffi": 0,
+   "libc": 0,
+   "async": 1,
+   "macro_rules": 0,
+   "generic_impl": 1,
+   "dyn": 2,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/reject_tests.rs",
+     1
+    ]
+   ],
+   "threads": [
+    [
+     "src/plsql/compile.rs",
+     4
+    ],
+    [
+     "src/plsql/tests.rs",
+     1
+    ]
+   ],
+   "async": [
+    [
+     "src/reject_tests.rs",
+     1
+    ]
+   ],
+   "generic_impl": [
+    [
+     "src/plpgsql/body.rs",
+     1
+    ]
+   ],
+   "dyn": [
+    [
+     "src/interp.rs",
+     2
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-sql",
+  "deps": {
+   "mpedb-types": {
+    "workspace": true
+   },
+   "blake3": {
+    "workspace": true
+   }
+  },
+  "dev": {},
+  "build_deps": {},
+  "lib": {},
+  "features": [
+   "pg-dialect"
+  ],
+  "build_rs": false,
+  "lines": {
+   "src": 49115,
+   "tests": 594,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 0,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 2,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 2,
+   "process": 0,
+   "ffi": 0,
+   "libc": 0,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 12,
+   "dyn": 13,
+   "transmute": 0,
+   "raw_ptr": 2
+  },
+  "top_files": {
+   "atomic": [
+    [
+     "src/planner/mod.rs",
+     2
+    ]
+   ],
+   "threads": [
+    [
+     "src/parser/tests.rs",
+     2
+    ]
+   ],
+   "generic_impl": [
+    [
+     "src/parser/mod.rs",
+     2
+    ],
+    [
+     "src/binder/scope.rs",
+     1
+    ],
+    [
+     "src/binder/mod.rs",
+     1
+    ],
+    [
+     "src/binder/cmp.rs",
+     1
+    ]
+   ],
+   "dyn": [
+    [
+     "src/plan/explain.rs",
+     3
+    ],
+    [
+     "src/planner/sequence.rs",
+     3
+    ],
+    [
+     "src/planner/mod.rs",
+     3
+    ],
+    [
+     "src/binder/registry.rs",
+     1
+    ]
+   ],
+   "raw_ptr": [
+    [
+     "src/parser/mod.rs",
+     1
+    ],
+    [
+     "src/parser/expr.rs",
+     1
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-sqlitefmt",
+  "deps": {
+   "libc@cfg(unix)": "0.2"
+  },
+  "dev": {
+   "rusqlite": {
+    "version": "0.31",
+    "features": [
+     "bundled"
+    ]
+   },
+   "mpedb-testkit": {
+    "path": "../mpedb-testkit"
+   }
+  },
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 3307,
+   "tests": 593,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 5,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 0,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 12,
+   "threads": 1,
+   "process": 4,
+   "ffi": 0,
+   "libc": 20,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 0,
+   "dyn": 5,
+   "transmute": 0,
+   "raw_ptr": 2
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/lock.rs",
+     5
+    ]
+   ],
+   "filelock": [
+    [
+     "src/lock.rs",
+     12
+    ]
+   ],
+   "threads": [
+    [
+     "src/stamp.rs",
+     1
+    ]
+   ],
+   "process": [
+    [
+     "src/write.rs",
+     4
+    ]
+   ],
+   "libc": [
+    [
+     "src/lock.rs",
+     20
+    ]
+   ],
+   "dyn": [
+    [
+     "src/lib.rs",
+     5
+    ]
+   ],
+   "raw_ptr": [
+    [
+     "src/lock.rs",
+     2
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-testkit",
+  "deps": {
+   "mpedb": {
+    "workspace": true
+   },
+   "mpedb-sql": {
+    "workspace": true
+   },
+   "mpedb-types": {
+    "workspace": true
+   },
+   "rusqlite": {
+    "version": "0.31",
+    "features": [
+     "bundled"
+    ]
+   },
+   "libc@cfg(unix)": {
+    "workspace": true
+   }
+  },
+  "dev": {},
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 5564,
+   "tests": 379,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 1,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 15,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 1,
+   "process": 7,
+   "ffi": 0,
+   "libc": 2,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 1,
+   "dyn": 0,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "unsafe_blk": [
+    [
+     "src/lib.rs",
+     1
+    ]
+   ],
+   "atomic": [
+    [
+     "src/bin/sqlite_corpus/main.rs",
+     12
+    ],
+    [
+     "src/lib.rs",
+     3
+    ]
+   ],
+   "threads": [
+    [
+     "src/bin/sqlite_corpus/main.rs",
+     1
+    ]
+   ],
+   "process": [
+    [
+     "src/pg.rs",
+     6
+    ],
+    [
+     "src/lib.rs",
+     1
+    ]
+   ],
+   "libc": [
+    [
+     "src/lib.rs",
+     2
+    ]
+   ],
+   "generic_impl": [
+    [
+     "src/slt.rs",
+     1
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-types",
+  "deps": {
+   "blake3": {
+    "workspace": true
+   },
+   "serde": {
+    "workspace": true
+   },
+   "toml": {
+    "workspace": true
+   }
+  },
+  "dev": {},
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 24880,
+   "tests": 0,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 0,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 0,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 0,
+   "process": 0,
+   "ffi": 0,
+   "libc": 0,
+   "async": 0,
+   "macro_rules": 2,
+   "generic_impl": 1,
+   "dyn": 5,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "macro_rules": [
+    [
+     "src/expr/mod.rs",
+     2
+    ]
+   ],
+   "generic_impl": [
+    [
+     "src/expr/json.rs",
+     1
+    ]
+   ],
+   "dyn": [
+    [
+     "src/expr/mod.rs",
+     3
+    ],
+    [
+     "src/error.rs",
+     1
+    ],
+    [
+     "src/agg.rs",
+     1
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-vecbench",
+  "deps": {
+   "mpedb": {
+    "workspace": true
+   }
+  },
+  "dev": {},
+  "build_deps": {},
+  "lib": {},
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 570,
+   "tests": 0,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 0,
+   "unsafe_fn": 0,
+   "unsafe_impl": 0,
+   "atomic": 0,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 0,
+   "process": 0,
+   "ffi": 0,
+   "libc": 0,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 0,
+   "dyn": 4,
+   "transmute": 0,
+   "raw_ptr": 0
+  },
+  "top_files": {
+   "dyn": [
+    [
+     "src/main.rs",
+     4
+    ]
+   ]
+  }
+ },
+ {
+  "crate": "mpedb-wasm",
+  "deps": {
+   "mpedb": {
+    "workspace": true
+   },
+   "mpedb-types": {
+    "workspace": true
+   },
+   "mpedb-sql": {
+    "workspace": true
+   }
+  },
+  "dev": {},
+  "build_deps": {},
+  "lib": {
+   "crate-type": [
+    "cdylib",
+    "rlib"
+   ]
+  },
+  "features": [],
+  "build_rs": false,
+  "lines": {
+   "src": 1119,
+   "tests": 122,
+   "other": 0
+  },
+  "counts": {
+   "unsafe_blk": 0,
+   "unsafe_fn": 4,
+   "unsafe_impl": 0,
+   "atomic": 0,
+   "fence": 0,
+   "mmap": 0,
+   "futex": 0,
+   "filelock": 0,
+   "threads": 0,
+   "process": 0,
+   "ffi": 16,
+   "libc": 0,
+   "async": 0,
+   "macro_rules": 0,
+   "generic_impl": 0,
+   "dyn": 0,
+   "transmute": 0,
+   "raw_ptr": 11
+  },
+  "top_files": {
+   "unsafe_fn": [
+    [
+     "src/lib.rs",
+     4
+    ]
+   ],
+   "ffi": [
+    [
+     "src/lib.rs",
+     16
+    ]
+   ],
+   "raw_ptr": [
+    [
+     "src/lib.rs",
+     11
+    ]
+   ]
+  }
+ }
+]

@@ -10,8 +10,8 @@ Patches against mpedb at `MPEDB_COMMIT` (`70543d176049`):
   is the summary.
 
 **Licence.** These patches are changes to mpedb and are under mpedb's licence
-(`LicenseRef-mpedb-1.0`, the `LICENSE` file of mpedb). They are not covered by anything else in
-this repository. They are kept here, in the private repo, and have not been sent upstream.
+(`LicenseRef-mpedb-1.0`, copied here as [`LICENSE`](LICENSE)). They are not covered by anything else in
+this repository. They are kept here and have not been sent upstream.
 
 | patch | what | files |
 |---|---|---|
